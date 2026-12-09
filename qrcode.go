@@ -45,40 +45,30 @@ var (
 	reQRCertNumber = regexp.MustCompile(`^(0|[1-9][0-9]{0,3})$`)
 
 	// Per AT QR Code Technical Specification v1.1:
-	// D follows InvoiceType, MovementType, WorkType or PaymentType.
-	validQRDocTypes = func() map[string]bool {
-		m := make(map[string]bool)
-		for _, list := range SeriesDocTypesByClass {
-			for _, c := range list {
-				m[c.Code] = true
+	// E must match the allowed status set for D's document family (union when a code belongs to
+	// multiple families, e.g. RP/RE/CS/LD/RA in both InvoiceTypes and WorkTypes).
+	validQRStatusesByDocType = func() map[string]map[string]bool {
+		m := make(map[string]map[string]bool)
+		addFamily := func(codes []Code, statuses ...string) {
+			for _, c := range codes {
+				if m[c.Code] == nil {
+					m[c.Code] = make(map[string]bool)
+				}
+				for _, st := range statuses {
+					m[c.Code][st] = true
+				}
 			}
 		}
-		for _, c := range InvoiceTypes {
-			m[c.Code] = true
-		}
-		for _, c := range MovementTypes {
-			m[c.Code] = true
-		}
-		for _, c := range WorkTypes {
-			m[c.Code] = true
-		}
-		for _, c := range PaymentTypes {
-			m[c.Code] = true
-		}
+		addFamily(SeriesDocTypesByClass["SI"], "N", "A", "F", "S", "R")
+		addFamily(InvoiceTypes, "N", "A", "F", "S", "R")
+		addFamily(SeriesDocTypesByClass["MG"], "N", "T", "A", "F", "R")
+		addFamily(MovementTypes, "N", "T", "A", "F", "R")
+		addFamily(SeriesDocTypesByClass["WD"], "N", "A", "F")
+		addFamily(WorkTypes, "N", "A", "F")
+		addFamily(SeriesDocTypesByClass["PY"], "N", "A")
+		addFamily(PaymentTypes, "N", "A")
 		return m
 	}()
-
-	// Per AT QR Code Technical Specification v1.1:
-	// E follows InvoiceStatus (N, A, F, S, R), MovementStatus (N, T, A, F, R),
-	// WorkStatus (N, A, F), or PaymentStatus (N, A).
-	validQRDocStatuses = map[string]bool{
-		"N": true,
-		"A": true,
-		"F": true,
-		"S": true,
-		"T": true,
-		"R": true,
-	}
 )
 
 func normalizeQRDate(s string) (string, bool) {
@@ -103,14 +93,18 @@ func formatQRMonetary(s string) (string, bool) {
 	if !ValidMonetary(s) {
 		return "", false
 	}
-	if dot := strings.IndexByte(s, '.'); dot >= 0 {
-		frac := s[dot+1:]
-		if len(frac) == 1 {
-			return s + "0", true
-		}
-		return s, true
+	intPart, fracPart, hasDot := strings.Cut(s, ".")
+	intPart = strings.TrimLeft(intPart, "0")
+	if intPart == "" {
+		intPart = "0"
 	}
-	return s + ".00", true
+	if !hasDot {
+		return intPart + ".00", true
+	}
+	if len(fracPart) == 1 {
+		return intPart + "." + fracPart + "0", true
+	}
+	return intPart + "." + fracPart, true
 }
 
 // Check validates q against Portaria n.º 195/2020 and AT's QR code technical specification v1.1.
@@ -127,11 +121,11 @@ func (q QRCode) Check() error {
 	if !ValidTaxIDCountry(q.CustomerCountry) {
 		ps.add("CustomerCountry", "must be an ISO-2 country code or Desconhecido")
 	}
-	if !validQRDocTypes[q.DocType] {
+	allowedStatuses, docTypeOK := validQRStatusesByDocType[q.DocType]
+	if !docTypeOK {
 		ps.add("DocType", "must be a valid AT document type (e.g. FT, FS, FR, NC, ND, GR, GT, GA, GC, GD, RC)")
-	}
-	if !validQRDocStatuses[q.DocStatus] {
-		ps.add("DocStatus", "must be one of N, A, F, S, T, R")
+	} else if !allowedStatuses[q.DocStatus] {
+		ps.add("DocStatus", "not valid for DocType "+q.DocType)
 	}
 	if _, ok := normalizeQRDate(q.DocDate); !ok {
 		ps.add("DocDate", "must be a valid date in YYYYMMDD or YYYY-MM-DD format")

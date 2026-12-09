@@ -92,14 +92,14 @@ func ValidDocumentNo(s string) bool {
 	return validText(s, 1, 60) && reDocNo.MatchString(s)
 }
 
-// ValidValidationCode reports whether s is an 8-character uppercase alphanumeric AT series validation code.
+// ValidValidationCode reports whether s is an 8-character alphanumeric AT series validation code.
 func ValidValidationCode(s string) bool {
 	return reValidationCode.MatchString(s)
 }
 
 // ValidATCUD reports whether s matches Portaria n.º 195/2020's ATCUD format:
 // `<validationCode>-<seq>` where validationCode is "0" (when no series code was communicated)
-// or an 8-character uppercase alphanumeric code, and seq is a positive integer up to 25 digits (length <= 100).
+// or an 8-character alphanumeric code, and seq is a positive integer up to 25 digits (length <= 100).
 func ValidATCUD(s string) bool {
 	return len(s) <= 100 && reATCUD.MatchString(s)
 }
@@ -130,7 +130,7 @@ func FormatATCUD(validationCode string, seq uint64) (string, error) {
 		code = "0"
 	}
 	if code != "0" && !ValidValidationCode(code) {
-		return "", fmt.Errorf("validation code must be \"0\" or 8 uppercase alphanumeric characters")
+		return "", fmt.Errorf("validation code must be \"0\" or 8 alphanumeric characters")
 	}
 	return code + "-" + strconv.FormatUint(seq, 10), nil
 }

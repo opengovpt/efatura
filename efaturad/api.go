@@ -41,7 +41,7 @@ const maxBody = 1 << 20
 // approve marks HTTP operations that require the approver's token.
 const approveMeta = "approve"
 
-// Never echo caller input (values or unexpected property names) in validation errors.
+// Never echo caller input (values, unexpected property keys including dotted keys, or raw JSON unmarshal numbers) in validation errors.
 func init() {
 	huma.DefaultArrayNullable = false
 	newError := huma.NewError
@@ -51,12 +51,21 @@ func init() {
 			if errors.As(e, &d) {
 				d.Value = nil
 				if d.Message == "unexpected property" {
-					if idx := strings.LastIndexByte(d.Location, '.'); idx > 0 {
-						d.Location = d.Location[:idx]
-					} else {
+					// Always strip the entire unknown property name (which may itself contain dots).
+					if strings.HasPrefix(d.Location, "body.") {
 						d.Location = "body"
+					} else {
+						d.Location = ""
 					}
 				}
+				if strings.Contains(d.Message, "cannot unmarshal") || strings.Contains(d.Message, "invalid character") {
+					d.Message = "invalid JSON value"
+				}
+			}
+		}
+		if status == http.StatusBadRequest || status == http.StatusUnprocessableEntity {
+			if strings.Contains(msg, "cannot unmarshal") || strings.Contains(msg, "invalid character") {
+				msg = "invalid JSON body"
 			}
 		}
 		return newError(status, msg, errs...)

@@ -229,8 +229,8 @@ type TransportResponse struct {
 }
 
 type xmlTransportResponseStatus struct {
-	ReturnCode    *string `xml:"ReturnCode"`
-	ReturnMessage string  `xml:"ReturnMessage"`
+	ReturnCodes   []string `xml:"ReturnCode"`
+	ReturnMessage string   `xml:"ReturnMessage"`
 }
 
 type xmlTransportResponse struct {
@@ -265,7 +265,7 @@ func (c *Client) SendTransportXML(ctx context.Context, body []byte) (TransportRe
 	}
 	statuses := make([]TransportResponseStatus, len(raw.ResponseStatus))
 	for i, s := range raw.ResponseStatus {
-		code, err := parseRequiredXMLInt(s.ReturnCode, "ReturnCode")
+		code, err := parseRequiredSingleXMLInt(s.ReturnCodes, "ReturnCode")
 		if err != nil {
 			return TransportResponse{}, err
 		}

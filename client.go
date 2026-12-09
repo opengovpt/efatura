@@ -17,14 +17,17 @@ import (
 	"time"
 )
 
-// parseRequiredXMLInt strictly parses an integer decoded into a *string field, rejecting
-// missing elements, empty elements (<Tag/>), whitespace-only elements, and non-integers.
-// (Go's encoding/xml silently decodes <Tag/> into *int as 0 without error.)
-func parseRequiredXMLInt(raw *string, elem string) (int, error) {
-	if raw == nil {
+// parseRequiredSingleXMLInt strictly parses an integer decoded into a []string slice,
+// requiring exactly one element and rejecting missing, duplicate, empty (<Tag/>),
+// whitespace-only, or non-integer values.
+func parseRequiredSingleXMLInt(vals []string, elem string) (int, error) {
+	if len(vals) == 0 {
 		return 0, fmt.Errorf("efatura: AT SOAP response missing <%s>", elem)
 	}
-	s := strings.TrimSpace(*raw)
+	if len(vals) > 1 {
+		return 0, fmt.Errorf("efatura: AT SOAP response has duplicate <%s>", elem)
+	}
+	s := strings.TrimSpace(vals[0])
 	if s == "" {
 		return 0, fmt.Errorf("efatura: AT SOAP response has empty <%s>", elem)
 	}
@@ -231,8 +234,89 @@ type soapRawBodyOut struct {
 	Inner []byte `xml:",innerxml"`
 }
 
-type soapEnvelopeIn struct {
-	Body soapBodyIn `xml:"Body"`
+// parseSOAPEnvelopeStrictly parses a SOAP 1.1 Envelope, requiring a root <Envelope> element in
+// SOAPEnvelopeNS, exactly one <Body> child, and no trailing non-whitespace tokens after </Envelope>.
+func parseSOAPEnvelopeStrictly(raw []byte) ([]byte, error) {
+	dec := xml.NewDecoder(bytes.NewReader(raw))
+	var root xml.StartElement
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		switch t := tok.(type) {
+		case xml.ProcInst, xml.Comment:
+			continue
+		case xml.CharData:
+			if len(bytes.TrimSpace(t)) == 0 {
+				continue
+			}
+			return nil, errors.New("unexpected character data before SOAP Envelope")
+		case xml.StartElement:
+			root = t
+		default:
+			return nil, errors.New("unexpected token before SOAP Envelope")
+		}
+		break
+	}
+	if root.Name.Local != "Envelope" || root.Name.Space != SOAPEnvelopeNS {
+		return nil, fmt.Errorf("unexpected root element {%s}%s (expected SOAP 1.1 Envelope)", root.Name.Space, root.Name.Local)
+	}
+
+	var bodyRaw []byte
+	bodyCount := 0
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		switch t := tok.(type) {
+		case xml.EndElement:
+			goto afterRoot
+		case xml.StartElement:
+			if t.Name.Local == "Body" && t.Name.Space == SOAPEnvelopeNS {
+				bodyCount++
+				if bodyCount > 1 {
+					return nil, errors.New("duplicate SOAP Body element")
+				}
+				var b soapBodyIn
+				if err := dec.DecodeElement(&b, &t); err != nil {
+					return nil, err
+				}
+				bodyRaw = b.Raw
+			} else {
+				if err := dec.Skip(); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+afterRoot:
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		switch t := tok.(type) {
+		case xml.Comment:
+			continue
+		case xml.CharData:
+			if len(bytes.TrimSpace(t)) == 0 {
+				continue
+			}
+			return nil, errors.New("trailing data after SOAP Envelope")
+		default:
+			return nil, errors.New("trailing content after SOAP Envelope")
+		}
+	}
+	if bodyCount != 1 {
+		return nil, errors.New("SOAP Envelope missing Body")
+	}
+	return bodyRaw, nil
 }
 
 type soapBodyIn struct {
@@ -300,17 +384,17 @@ func (c *Client) call(ctx context.Context, endpoint, soapAction, wantRespElem st
 		return fmt.Errorf("efatura: SOAP response exceeded %d bytes", maxResponseBytes)
 	}
 
-	// Attempt to decode SOAP Envelope (even on HTTP 500, where SOAP 1.1 puts Faults).
-	var env soapEnvelopeIn
-	if err := xml.Unmarshal(raw, &env); err != nil {
+	// Strictly parse SOAP 1.1 Envelope (even on HTTP 500, where SOAP 1.1 puts Faults).
+	bodyRaw, err := parseSOAPEnvelopeStrictly(raw)
+	if err != nil {
 		if resp.StatusCode != http.StatusOK {
 			return fmt.Errorf("efatura: HTTP %d from AT (non-SOAP response)", resp.StatusCode)
 		}
 		return fmt.Errorf("efatura: decode SOAP envelope: %w", err)
 	}
 
-	// Find the first element inside <Body>.
-	dec := xml.NewDecoder(bytes.NewReader(env.Body.Raw))
+	// Find the first element inside <Body> and reject multiple sibling payload elements.
+	dec := xml.NewDecoder(bytes.NewReader(bodyRaw))
 	for {
 		t, err := dec.Token()
 		if err == io.EOF {
@@ -348,6 +432,26 @@ func (c *Client) call(ctx context.Context, endpoint, soapAction, wantRespElem st
 		if err := dec.DecodeElement(dst, &se); err != nil {
 			return fmt.Errorf("efatura: decode SOAP response %s: %w", se.Name.Local, err)
 		}
-		return nil
+		// Reject trailing sibling elements inside <Body>.
+		for {
+			t2, err := dec.Token()
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("efatura: parse trailing SOAP Body: %w", err)
+			}
+			switch x := t2.(type) {
+			case xml.Comment:
+				continue
+			case xml.CharData:
+				if len(bytes.TrimSpace(x)) == 0 {
+					continue
+				}
+				return errors.New("efatura: unexpected trailing data inside SOAP Body")
+			default:
+				return errors.New("efatura: unexpected multiple elements inside SOAP Body")
+			}
+		}
 	}
 }

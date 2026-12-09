@@ -72,25 +72,6 @@ func (st *submissionStore) sweepLocked() {
 	}
 }
 
-func (st *submissionStore) evictOldestCompletedLocked() bool {
-	var oldestID string
-	var oldestExp time.Time
-	for id, e := range st.m {
-		if e.Status != "sent" && e.Status != "failed" {
-			continue
-		}
-		if oldestID == "" || e.Expires.Before(oldestExp) {
-			oldestID = id
-			oldestExp = e.Expires
-		}
-	}
-	if oldestID == "" {
-		return false
-	}
-	delete(st.m, oldestID)
-	return true
-}
-
 func (st *submissionStore) add(svc, op, env string, xmlBody []byte, send sendXMLFunc) (Submission, error) {
 	var raw [16]byte
 	_, _ = rand.Read(raw[:])
@@ -116,8 +97,8 @@ func (st *submissionStore) add(svc, op, env string, xmlBody []byte, send sendXML
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.sweepLocked()
-	if len(st.m) >= maxStoredSubs && !st.evictOldestCompletedLocked() {
-		return Submission{}, huma.Error429TooManyRequests("too many pending submission previews; cancel unwanted previews with DELETE /v1/submissions/{id} or DELETE /v1/submissions")
+	if len(st.m) >= maxStoredSubs {
+		return Submission{}, huma.Error429TooManyRequests("too many in-memory submissions; cancel unwanted previews with DELETE /v1/submissions/{id} or DELETE /v1/submissions")
 	}
 	st.m[id] = e
 	return e.Submission, nil

@@ -233,8 +233,8 @@ func (req QuerySeriesRequest) Check() error {
 		} else if req.DocType != "" && !ValidDocClassType(req.DocClass, req.DocType) {
 			ps.add("DocType", "not valid for DocClass "+req.DocClass)
 		}
-	} else if req.DocType != "" && len(req.DocType) != 2 {
-		ps.add("DocType", "must be 2 characters")
+	} else if req.DocType != "" && !validText(req.DocType, 2, 2) {
+		ps.add("DocType", "must be 2 printable characters")
 	}
 	if req.ValidationCode != "" && !ValidValidationCode(req.ValidationCode) {
 		ps.add("ValidationCode", "must be 8 alphanumeric characters")
@@ -340,41 +340,52 @@ type QuerySeriesResponse struct {
 }
 
 type xmlOperationResult struct {
-	Code    *string `xml:"codResultOper"`
-	Message string  `xml:"msgResultOper"`
+	Codes   []string `xml:"codResultOper"`
+	Message string   `xml:"msgResultOper"`
 }
 
 type xmlSeriesResponseBody struct {
-	Series *SeriesInfo         `xml:"infoSerie"`
-	Result *xmlOperationResult `xml:"infoResultOper"`
+	Series  *SeriesInfo          `xml:"infoSerie"`
+	Results []xmlOperationResult `xml:"infoResultOper"`
 }
 
 type xmlQuerySeriesResponseBody struct {
-	Series []SeriesInfo        `xml:"infoSerie"`
-	Result *xmlOperationResult `xml:"infoResultOper"`
+	Series  []SeriesInfo         `xml:"infoSerie"`
+	Results []xmlOperationResult `xml:"infoResultOper"`
 }
 
 type xmlRegisterSeriesResponse struct {
-	Resp *xmlSeriesResponseBody `xml:"registarSerieResp"`
+	Resps []xmlSeriesResponseBody `xml:"registarSerieResp"`
 }
 
 type xmlFinalizeSeriesResponse struct {
-	Resp *xmlSeriesResponseBody `xml:"finalizarSerieResp"`
+	Resps []xmlSeriesResponseBody `xml:"finalizarSerieResp"`
 }
 
 type xmlCancelSeriesResponse struct {
-	Resp *xmlSeriesResponseBody `xml:"anularSerieResp"`
+	Resps []xmlSeriesResponseBody `xml:"anularSerieResp"`
 }
 
 type xmlQuerySeriesResponse struct {
-	Resp *xmlQuerySeriesResponseBody `xml:"consultarSeriesResp"`
+	Resps []xmlQuerySeriesResponseBody `xml:"consultarSeriesResp"`
 }
 
-func decodeSeriesResponse(body *xmlSeriesResponseBody, elem string) (SeriesResponse, error) {
-	if body == nil || body.Result == nil {
+func decodeSeriesResponse(bodies []xmlSeriesResponseBody, elem string) (SeriesResponse, error) {
+	if len(bodies) == 0 {
+		return SeriesResponse{}, fmt.Errorf("efatura: AT SeriesWS missing %s", elem)
+	}
+	if len(bodies) > 1 {
+		return SeriesResponse{}, fmt.Errorf("efatura: AT SeriesWS duplicate %s", elem)
+	}
+	body := bodies[0]
+	if len(body.Results) == 0 {
 		return SeriesResponse{}, fmt.Errorf("efatura: AT SeriesWS %s missing infoResultOper", elem)
 	}
-	code, err := parseRequiredXMLInt(body.Result.Code, "codResultOper")
+	if len(body.Results) > 1 {
+		return SeriesResponse{}, fmt.Errorf("efatura: AT SeriesWS %s duplicate infoResultOper", elem)
+	}
+	res := body.Results[0]
+	code, err := parseRequiredSingleXMLInt(res.Codes, "codResultOper")
 	if err != nil {
 		return SeriesResponse{}, err
 	}
@@ -383,7 +394,7 @@ func decodeSeriesResponse(body *xmlSeriesResponseBody, elem string) (SeriesRespo
 	}
 	return SeriesResponse{
 		Series: body.Series,
-		Result: OperationResult{Code: code, Message: body.Result.Message},
+		Result: OperationResult{Code: code, Message: res.Message},
 	}, nil
 }
 
@@ -396,19 +407,19 @@ func (c *Client) SendSeriesXML(ctx context.Context, opName string, body []byte) 
 		if err := c.call(ctx, c.seriesURL, "", "registarSerieResponse", body, &out); err != nil {
 			return SeriesResponse{}, err
 		}
-		return decodeSeriesResponse(out.Resp, "registarSerieResp")
+		return decodeSeriesResponse(out.Resps, "registarSerieResp")
 	case "finalizarSerie":
 		var out xmlFinalizeSeriesResponse
 		if err := c.call(ctx, c.seriesURL, "", "finalizarSerieResponse", body, &out); err != nil {
 			return SeriesResponse{}, err
 		}
-		return decodeSeriesResponse(out.Resp, "finalizarSerieResp")
+		return decodeSeriesResponse(out.Resps, "finalizarSerieResp")
 	case "anularSerie":
 		var out xmlCancelSeriesResponse
 		if err := c.call(ctx, c.seriesURL, "", "anularSerieResponse", body, &out); err != nil {
 			return SeriesResponse{}, err
 		}
-		return decodeSeriesResponse(out.Resp, "anularSerieResp")
+		return decodeSeriesResponse(out.Resps, "anularSerieResp")
 	default:
 		return SeriesResponse{}, fmt.Errorf("efatura: unknown SeriesWS operation %q", opName)
 	}
@@ -451,14 +462,25 @@ func (c *Client) QuerySeries(ctx context.Context, req QuerySeriesRequest) (Query
 	if err := c.call(ctx, c.seriesURL, "", "consultarSeriesResponse", body, &out); err != nil {
 		return QuerySeriesResponse{}, err
 	}
-	if out.Resp == nil || out.Resp.Result == nil {
+	if len(out.Resps) == 0 {
+		return QuerySeriesResponse{}, fmt.Errorf("efatura: AT SeriesWS missing consultarSeriesResp")
+	}
+	if len(out.Resps) > 1 {
+		return QuerySeriesResponse{}, fmt.Errorf("efatura: AT SeriesWS duplicate consultarSeriesResp")
+	}
+	resp := out.Resps[0]
+	if len(resp.Results) == 0 {
 		return QuerySeriesResponse{}, fmt.Errorf("efatura: AT SeriesWS consultarSeriesResp missing infoResultOper")
 	}
-	code, err := parseRequiredXMLInt(out.Resp.Result.Code, "codResultOper")
+	if len(resp.Results) > 1 {
+		return QuerySeriesResponse{}, fmt.Errorf("efatura: AT SeriesWS consultarSeriesResp duplicate infoResultOper")
+	}
+	res := resp.Results[0]
+	code, err := parseRequiredSingleXMLInt(res.Codes, "codResultOper")
 	if err != nil {
 		return QuerySeriesResponse{}, err
 	}
-	series := out.Resp.Series
+	series := resp.Series
 	if series == nil {
 		series = []SeriesInfo{}
 	}
@@ -468,6 +490,6 @@ func (c *Client) QuerySeries(ctx context.Context, req QuerySeriesRequest) (Query
 	}
 	return QuerySeriesResponse{
 		Series: series,
-		Result: OperationResult{Code: code, Message: out.Resp.Result.Message},
+		Result: OperationResult{Code: code, Message: res.Message},
 	}, nil
 }

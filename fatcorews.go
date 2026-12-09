@@ -23,13 +23,13 @@ type FatcoreResponse struct {
 func (r FatcoreResponse) OK() bool { return r.Code == 0 }
 
 type xmlFatcoreResponse struct {
-	Code          *string `xml:"CodigoResposta"`
-	Message       string  `xml:"Mensagem"`
-	OperationDate string  `xml:"DataOperacao"`
+	Codes         []string `xml:"CodigoResposta"`
+	Message       string   `xml:"Mensagem"`
+	OperationDate string   `xml:"DataOperacao"`
 }
 
 type xmlFatcoreResponseEnvelope struct {
-	Response *xmlFatcoreResponse `xml:"Response"`
+	Responses []xmlFatcoreResponse `xml:"Response"`
 }
 
 // Channel identifies the optional CanalRegisto registration channel.
@@ -1110,17 +1110,21 @@ func (c *Client) SendFatcoreXML(ctx context.Context, opName string, body []byte)
 	if err := c.call(ctx, c.fatcoreURL, "", wantElem, body, &out); err != nil {
 		return FatcoreResponse{}, err
 	}
-	if out.Response == nil {
+	if len(out.Responses) == 0 {
 		return FatcoreResponse{}, errors.New("efatura: AT fatcorews response missing <Response>")
 	}
-	code, err := parseRequiredXMLInt(out.Response.Code, "CodigoResposta")
+	if len(out.Responses) > 1 {
+		return FatcoreResponse{}, errors.New("efatura: AT fatcorews response has duplicate <Response>")
+	}
+	resp := out.Responses[0]
+	code, err := parseRequiredSingleXMLInt(resp.Codes, "CodigoResposta")
 	if err != nil {
 		return FatcoreResponse{}, err
 	}
 	return FatcoreResponse{
 		Code:          code,
-		Message:       out.Response.Message,
-		OperationDate: out.Response.OperationDate,
+		Message:       resp.Message,
+		OperationDate: resp.OperationDate,
 	}, nil
 }
 

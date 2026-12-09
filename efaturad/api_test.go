@@ -376,16 +376,28 @@ func TestAdversarialEfaturadHardening(t *testing.T) {
 		t.Fatalf("lowercase bearer = %d, want 200", resp.StatusCode)
 	}
 
-	// 2. 422 validation errors must never echo caller values OR unexpected property keys.
+	// 2. 422/400 validation errors must never echo caller values, dotted unexpected keys, or oversized numbers.
 	resp, raw := doJSON(t, http.MethodPost, onSrv.URL+"/v1/tools/nif/validate", testReader, map[string]any{
-		"nif":             "599999993",
-		"SECRET501442600": "value",
+		"nif":               "599999993",
+		"SECRET501442600.x": "value",
 	})
 	if resp.StatusCode != http.StatusUnprocessableEntity {
-		t.Fatalf("unexpected property = %d, want 422: %s", resp.StatusCode, raw)
+		t.Fatalf("unexpected dotted property = %d, want 422: %s", resp.StatusCode, raw)
 	}
 	if strings.Contains(string(raw), "SECRET501442600") {
-		t.Fatalf("422 echoed unexpected property key: %s", raw)
+		t.Fatalf("422 echoed dotted unexpected property key: %s", raw)
+	}
+	reqBigNum, _ := http.NewRequest(http.MethodPost, onSrv.URL+"/v1/tools/atcud/format", strings.NewReader(`{"validationCode":"ABCD1234","sequence":215999992000000000000000000000}`))
+	reqBigNum.Header.Set("Authorization", "Bearer "+testReader)
+	reqBigNum.Header.Set("Content-Type", "application/json")
+	respBigNum, err := http.DefaultClient.Do(reqBigNum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawBigNum, _ := io.ReadAll(respBigNum.Body)
+	respBigNum.Body.Close()
+	if strings.Contains(string(rawBigNum), "215999992") {
+		t.Fatalf("oversized int leaked in %d response: %s", respBigNum.StatusCode, rawBigNum)
 	}
 
 	// 3. /mcp enforces 1 MiB body limit (2 MiB payload gets 413).

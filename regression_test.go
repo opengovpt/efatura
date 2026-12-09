@@ -97,6 +97,54 @@ func TestFailClosedMalformedSOAPResponses(t *testing.T) {
 				return err
 			},
 		},
+		{
+			name: "fatcore duplicate CodigoResposta",
+			soap: `<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body><RegisterInvoiceResponse xmlns="http://factemi.at.min_financas.pt/documents"><Response><CodigoResposta>1</CodigoResposta><CodigoResposta>0</CodigoResposta></Response></RegisterInvoiceResponse></S:Body></S:Envelope>`,
+			call: func(c *efatura.Client) error {
+				_, err := c.SendFatcoreXML(context.Background(), "RegisterInvoice", []byte(`<RegisterInvoiceRequest xmlns="http://factemi.at.min_financas.pt/documents"/>`))
+				return err
+			},
+		},
+		{
+			name: "fatcore duplicate Response",
+			soap: `<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body><RegisterInvoiceResponse xmlns="http://factemi.at.min_financas.pt/documents"><Response><CodigoResposta>1</CodigoResposta></Response><Response><CodigoResposta>0</CodigoResposta></Response></RegisterInvoiceResponse></S:Body></S:Envelope>`,
+			call: func(c *efatura.Client) error {
+				_, err := c.SendFatcoreXML(context.Background(), "RegisterInvoice", []byte(`<RegisterInvoiceRequest xmlns="http://factemi.at.min_financas.pt/documents"/>`))
+				return err
+			},
+		},
+		{
+			name: "transport duplicate ReturnCode",
+			soap: `<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body><envioDocumentoTransporteResponseElem xmlns="https://servicos.portaldasfinancas.gov.pt/sgdtws/documentosTransporte/"><ResponseStatus><ReturnCode>99</ReturnCode><ReturnCode>0</ReturnCode></ResponseStatus></envioDocumentoTransporteResponseElem></S:Body></S:Envelope>`,
+			call: func(c *efatura.Client) error {
+				_, err := c.SendTransportXML(context.Background(), []byte(`<envioDocumentoTransporteRequestElem/>`))
+				return err
+			},
+		},
+		{
+			name: "duplicate SOAP Body hiding fault",
+			soap: `<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body><S:Fault><faultcode>S:Server</faultcode><faultstring>fail</faultstring></S:Fault></S:Body><S:Body><RegisterInvoiceResponse xmlns="http://factemi.at.min_financas.pt/documents"><Response><CodigoResposta>0</CodigoResposta></Response></RegisterInvoiceResponse></S:Body></S:Envelope>`,
+			call: func(c *efatura.Client) error {
+				_, err := c.SendFatcoreXML(context.Background(), "RegisterInvoice", []byte(`<RegisterInvoiceRequest xmlns="http://factemi.at.min_financas.pt/documents"/>`))
+				return err
+			},
+		},
+		{
+			name: "non-Envelope HTML root",
+			soap: `<html><Body><RegisterInvoiceResponse xmlns="http://factemi.at.min_financas.pt/documents"><Response><CodigoResposta>0</CodigoResposta></Response></RegisterInvoiceResponse></Body></html>`,
+			call: func(c *efatura.Client) error {
+				_, err := c.SendFatcoreXML(context.Background(), "RegisterInvoice", []byte(`<RegisterInvoiceRequest xmlns="http://factemi.at.min_financas.pt/documents"/>`))
+				return err
+			},
+		},
+		{
+			name: "trailing garbage after Envelope",
+			soap: `<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body><RegisterInvoiceResponse xmlns="http://factemi.at.min_financas.pt/documents"><Response><CodigoResposta>0</CodigoResposta></Response></RegisterInvoiceResponse></S:Body></S:Envelope><extra/>`,
+			call: func(c *efatura.Client) error {
+				_, err := c.SendFatcoreXML(context.Background(), "RegisterInvoice", []byte(`<RegisterInvoiceRequest xmlns="http://factemi.at.min_financas.pt/documents"/>`))
+				return err
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -234,6 +282,24 @@ func TestQRStrictSpecAndTransportAndNoEcho(t *testing.T) {
 	badSeq.ATCUD = "ABCD1234-999"
 	if _, err := badSeq.Encode(); err == nil {
 		t.Fatal("expected ATCUD sequence mismatch to fail")
+	}
+
+	// Cross-family QR DocType/DocStatus mismatches must fail.
+	for _, pair := range [][2]string{{"FT", "T"}, {"GT", "S"}, {"RC", "F"}} {
+		bad := qr
+		bad.DocType, bad.DocStatus = pair[0], pair[1]
+		bad.DocID = pair[0] + " A2026/1"
+		if err := bad.Check(); err == nil {
+			t.Errorf("expected DocType=%s + DocStatus=%s to fail Check", pair[0], pair[1])
+		}
+	}
+	// Leading-zero monetary amount must fail ParseQRCode.
+	if _, err := efatura.ParseQRCode(strings.Replace(canon, "O:123.00", "O:0123.00", 1)); err == nil {
+		t.Fatal("expected leading-zero amount O:0123.00 to fail ParseQRCode")
+	}
+	// Control char in QuerySeriesRequest.DocType without DocClass must fail.
+	if err := (efatura.QuerySeriesRequest{DocType: "\x0b1"}).Check(); err == nil {
+		t.Fatal("expected control char in QuerySeriesRequest.DocType to fail")
 	}
 
 	// Non-canonical ParseQRCode payloads must fail.
