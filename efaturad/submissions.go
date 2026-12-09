@@ -23,24 +23,31 @@ const (
 
 // Submission is a validated mutating AT request waiting in memory for human confirmation.
 type Submission struct {
-	ID              string                   `json:"id"`
-	Operation       string                   `json:"operation" doc:"AT SOAP operation name."`
-	Service         string                   `json:"service" enum:"SeriesWS,fatcorews"`
-	Environment     string                   `json:"environment" doc:"AT target environment (test, prod, or offline)."`
-	SHA256          string                   `json:"sha256" doc:"SHA-256 of the exact validated SOAP Body XML."`
-	Status          string                   `json:"status" enum:"pending,sending,sent,failed" doc:"pending until confirmed; sent once AT answers; failed if transmission errored."`
-	Expires         time.Time                `json:"expires" doc:"When efaturad drops this in-memory preview."`
-	XMLURL          string                   `json:"xmlUrl,omitempty" doc:"Relative URL to inspect the exact SOAP Body XML before confirming; cleared once sent."`
-	ConfirmURL      string                   `json:"confirmUrl" doc:"Relative URL where a human POSTs with the approver token to transmit this request to AT."`
-	SeriesResponse  *efatura.SeriesResponse  `json:"seriesResponse,omitempty" doc:"AT SeriesWS response, once sent."`
-	FatcoreResponse *efatura.FatcoreResponse `json:"fatcoreResponse,omitempty" doc:"AT fatcorews response, once sent."`
-	Error           string                   `json:"error,omitempty"`
+	ID                string                     `json:"id"`
+	Operation         string                     `json:"operation" doc:"AT SOAP operation name."`
+	Service           string                     `json:"service" enum:"SeriesWS,fatcorews,DocumentosTransporte"`
+	Environment       string                     `json:"environment" doc:"AT target environment (test, prod, or offline)."`
+	SHA256            string                     `json:"sha256" doc:"SHA-256 of the exact validated SOAP Body XML."`
+	Status            string                     `json:"status" enum:"pending,sending,sent,failed" doc:"pending until confirmed; sent once AT answers; failed if transmission errored."`
+	Expires           time.Time                  `json:"expires" doc:"When efaturad drops this in-memory preview."`
+	XMLURL            string                     `json:"xmlUrl,omitempty" doc:"Relative URL to inspect the exact SOAP Body XML before confirming; cleared once sent."`
+	ConfirmURL        string                     `json:"confirmUrl" doc:"Relative URL where a human POSTs with the approver token to transmit this request to AT."`
+	SeriesResponse    *efatura.SeriesResponse    `json:"seriesResponse,omitempty" doc:"AT SeriesWS response, once sent."`
+	FatcoreResponse   *efatura.FatcoreResponse   `json:"fatcoreResponse,omitempty" doc:"AT fatcorews response, once sent."`
+	TransportResponse *efatura.TransportResponse `json:"transportResponse,omitempty" doc:"AT DocumentosTransporte response (including ATDocCodeID), once sent."`
+	Error             string                     `json:"error,omitempty"`
+}
+
+type sendResult struct {
+	series    *efatura.SeriesResponse
+	fatcore   *efatura.FatcoreResponse
+	transport *efatura.TransportResponse
 }
 
 type submissionEntry struct {
 	Submission
 	xmlBody []byte
-	send    func(ctx context.Context, c *efatura.Client) (*efatura.SeriesResponse, *efatura.FatcoreResponse, error)
+	send    func(ctx context.Context, c *efatura.Client) (sendResult, error)
 }
 
 type submissionStore struct {
@@ -62,7 +69,7 @@ func (st *submissionStore) sweepLocked() {
 	}
 }
 
-func (st *submissionStore) add(svc, op, env string, xmlBody []byte, send func(context.Context, *efatura.Client) (*efatura.SeriesResponse, *efatura.FatcoreResponse, error)) (Submission, error) {
+func (st *submissionStore) add(svc, op, env string, xmlBody []byte, send func(context.Context, *efatura.Client) (sendResult, error)) (Submission, error) {
 	var raw [16]byte
 	_, _ = rand.Read(raw[:])
 	id := hex.EncodeToString(raw[:])
@@ -142,7 +149,7 @@ func (st *submissionStore) take(id string) (*submissionEntry, error) {
 	return &cp, nil
 }
 
-func (st *submissionStore) finish(id string, sr *efatura.SeriesResponse, fr *efatura.FatcoreResponse, err error) Submission {
+func (st *submissionStore) finish(id string, res sendResult, err error) Submission {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	e, ok := st.m[id]
@@ -156,8 +163,9 @@ func (st *submissionStore) finish(id string, sr *efatura.SeriesResponse, fr *efa
 		e.Error = err.Error()
 	} else {
 		e.Status = "sent"
-		e.SeriesResponse = sr
-		e.FatcoreResponse = fr
+		e.SeriesResponse = res.series
+		e.FatcoreResponse = res.fatcore
+		e.TransportResponse = res.transport
 	}
 	return e.Submission
 }
@@ -176,7 +184,7 @@ type submissionOut struct {
 	Body Submission
 }
 
-func (s *service) prepare(svc, op string, marshal func() ([]byte, error), send func(context.Context, *efatura.Client) (*efatura.SeriesResponse, *efatura.FatcoreResponse, error)) (*submissionOut, error) {
+func (s *service) prepare(svc, op string, marshal func() ([]byte, error), send func(context.Context, *efatura.Client) (sendResult, error)) (*submissionOut, error) {
 	xmlBody, err := marshal()
 	if err != nil {
 		return nil, err
@@ -192,6 +200,7 @@ func (s *service) registerSubmissions() {
 	subTags := []string{"Submissions"}
 	seriesTags := []string{"SeriesWS"}
 	fatcoreTags := []string{"fatcorews"}
+	transportTags := []string{"DocumentosTransporte"}
 
 	// ---- SeriesWS mutating operations (3) ----
 	type regSeriesIn struct {
@@ -206,12 +215,12 @@ func (s *service) registerSubmissions() {
 		Description: "Validates a RegisterSeriesRequest against AT's WSDL rules and returns a preview awaiting human confirmation.",
 	}, true, false, false, func(ctx context.Context, in *regSeriesIn) (*submissionOut, error) {
 		req := in.Body
-		return s.prepare("SeriesWS", "registarSerie", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (*efatura.SeriesResponse, *efatura.FatcoreResponse, error) {
+		return s.prepare("SeriesWS", "registarSerie", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (sendResult, error) {
 			r, err := c.RegisterSeries(ctx, req)
 			if err != nil {
-				return nil, nil, err
+				return sendResult{}, err
 			}
-			return &r, nil, nil
+			return sendResult{series: &r}, nil
 		})
 	})
 
@@ -227,12 +236,12 @@ func (s *service) registerSubmissions() {
 		Description: "Validates a FinalizeSeriesRequest and returns a preview awaiting human confirmation.",
 	}, true, false, false, func(ctx context.Context, in *finSeriesIn) (*submissionOut, error) {
 		req := in.Body
-		return s.prepare("SeriesWS", "finalizarSerie", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (*efatura.SeriesResponse, *efatura.FatcoreResponse, error) {
+		return s.prepare("SeriesWS", "finalizarSerie", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (sendResult, error) {
 			r, err := c.FinalizeSeries(ctx, req)
 			if err != nil {
-				return nil, nil, err
+				return sendResult{}, err
 			}
-			return &r, nil, nil
+			return sendResult{series: &r}, nil
 		})
 	})
 
@@ -248,12 +257,12 @@ func (s *service) registerSubmissions() {
 		Description: "Validates a CancelSeriesRequest (confirmNotIssued must be true) and returns a preview awaiting human confirmation.",
 	}, true, false, false, func(ctx context.Context, in *cancelSeriesIn) (*submissionOut, error) {
 		req := in.Body
-		return s.prepare("SeriesWS", "anularSerie", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (*efatura.SeriesResponse, *efatura.FatcoreResponse, error) {
+		return s.prepare("SeriesWS", "anularSerie", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (sendResult, error) {
 			r, err := c.CancelSeries(ctx, req)
 			if err != nil {
-				return nil, nil, err
+				return sendResult{}, err
 			}
-			return &r, nil, nil
+			return sendResult{series: &r}, nil
 		})
 	})
 
@@ -270,12 +279,12 @@ func (s *service) registerSubmissions() {
 		Description: "Validates an invoice against Fatcorews.wsdl and returns a preview awaiting human confirmation.",
 	}, true, false, false, func(ctx context.Context, in *regInvIn) (*submissionOut, error) {
 		req := in.Body
-		return s.prepare("fatcorews", "RegisterInvoice", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (*efatura.SeriesResponse, *efatura.FatcoreResponse, error) {
+		return s.prepare("fatcorews", "RegisterInvoice", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (sendResult, error) {
 			r, err := c.RegisterInvoice(ctx, req)
 			if err != nil {
-				return nil, nil, err
+				return sendResult{}, err
 			}
-			return nil, &r, nil
+			return sendResult{fatcore: &r}, nil
 		})
 	})
 
@@ -291,12 +300,12 @@ func (s *service) registerSubmissions() {
 		Description: "Validates an invoice status change against Fatcorews.wsdl and returns a preview awaiting human confirmation.",
 	}, true, false, false, func(ctx context.Context, in *chgInvIn) (*submissionOut, error) {
 		req := in.Body
-		return s.prepare("fatcorews", "ChangeInvoiceStatus", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (*efatura.SeriesResponse, *efatura.FatcoreResponse, error) {
+		return s.prepare("fatcorews", "ChangeInvoiceStatus", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (sendResult, error) {
 			r, err := c.ChangeInvoiceStatus(ctx, req)
 			if err != nil {
-				return nil, nil, err
+				return sendResult{}, err
 			}
-			return nil, &r, nil
+			return sendResult{fatcore: &r}, nil
 		})
 	})
 
@@ -312,12 +321,12 @@ func (s *service) registerSubmissions() {
 		Description: "Validates an invoice deletion request against Fatcorews.wsdl and returns a preview awaiting human confirmation.",
 	}, true, false, false, func(ctx context.Context, in *delInvIn) (*submissionOut, error) {
 		req := in.Body
-		return s.prepare("fatcorews", "DeleteInvoice", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (*efatura.SeriesResponse, *efatura.FatcoreResponse, error) {
+		return s.prepare("fatcorews", "DeleteInvoice", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (sendResult, error) {
 			r, err := c.DeleteInvoice(ctx, req)
 			if err != nil {
-				return nil, nil, err
+				return sendResult{}, err
 			}
-			return nil, &r, nil
+			return sendResult{fatcore: &r}, nil
 		})
 	})
 
@@ -333,12 +342,12 @@ func (s *service) registerSubmissions() {
 		Description: "Validates a work/conference document against Fatcorews.wsdl and returns a preview awaiting human confirmation.",
 	}, true, false, false, func(ctx context.Context, in *regWorkIn) (*submissionOut, error) {
 		req := in.Body
-		return s.prepare("fatcorews", "RegisterWork", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (*efatura.SeriesResponse, *efatura.FatcoreResponse, error) {
+		return s.prepare("fatcorews", "RegisterWork", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (sendResult, error) {
 			r, err := c.RegisterWork(ctx, req)
 			if err != nil {
-				return nil, nil, err
+				return sendResult{}, err
 			}
-			return nil, &r, nil
+			return sendResult{fatcore: &r}, nil
 		})
 	})
 
@@ -354,12 +363,12 @@ func (s *service) registerSubmissions() {
 		Description: "Validates a work document status change against Fatcorews.wsdl and returns a preview awaiting human confirmation.",
 	}, true, false, false, func(ctx context.Context, in *chgWorkIn) (*submissionOut, error) {
 		req := in.Body
-		return s.prepare("fatcorews", "ChangeWorkStatus", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (*efatura.SeriesResponse, *efatura.FatcoreResponse, error) {
+		return s.prepare("fatcorews", "ChangeWorkStatus", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (sendResult, error) {
 			r, err := c.ChangeWorkStatus(ctx, req)
 			if err != nil {
-				return nil, nil, err
+				return sendResult{}, err
 			}
-			return nil, &r, nil
+			return sendResult{fatcore: &r}, nil
 		})
 	})
 
@@ -375,12 +384,12 @@ func (s *service) registerSubmissions() {
 		Description: "Validates a work document deletion request against Fatcorews.wsdl and returns a preview awaiting human confirmation.",
 	}, true, false, false, func(ctx context.Context, in *delWorkIn) (*submissionOut, error) {
 		req := in.Body
-		return s.prepare("fatcorews", "DeleteWork", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (*efatura.SeriesResponse, *efatura.FatcoreResponse, error) {
+		return s.prepare("fatcorews", "DeleteWork", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (sendResult, error) {
 			r, err := c.DeleteWork(ctx, req)
 			if err != nil {
-				return nil, nil, err
+				return sendResult{}, err
 			}
-			return nil, &r, nil
+			return sendResult{fatcore: &r}, nil
 		})
 	})
 
@@ -396,12 +405,12 @@ func (s *service) registerSubmissions() {
 		Description: "Validates a cash-VAT payment receipt against Fatcorews.wsdl and returns a preview awaiting human confirmation.",
 	}, true, false, false, func(ctx context.Context, in *regPayIn) (*submissionOut, error) {
 		req := in.Body
-		return s.prepare("fatcorews", "RegisterPayment", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (*efatura.SeriesResponse, *efatura.FatcoreResponse, error) {
+		return s.prepare("fatcorews", "RegisterPayment", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (sendResult, error) {
 			r, err := c.RegisterPayment(ctx, req)
 			if err != nil {
-				return nil, nil, err
+				return sendResult{}, err
 			}
-			return nil, &r, nil
+			return sendResult{fatcore: &r}, nil
 		})
 	})
 
@@ -417,12 +426,12 @@ func (s *service) registerSubmissions() {
 		Description: "Validates a payment receipt status change against Fatcorews.wsdl and returns a preview awaiting human confirmation.",
 	}, true, false, false, func(ctx context.Context, in *chgPayIn) (*submissionOut, error) {
 		req := in.Body
-		return s.prepare("fatcorews", "ChangePaymentStatus", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (*efatura.SeriesResponse, *efatura.FatcoreResponse, error) {
+		return s.prepare("fatcorews", "ChangePaymentStatus", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (sendResult, error) {
 			r, err := c.ChangePaymentStatus(ctx, req)
 			if err != nil {
-				return nil, nil, err
+				return sendResult{}, err
 			}
-			return nil, &r, nil
+			return sendResult{fatcore: &r}, nil
 		})
 	})
 
@@ -438,12 +447,34 @@ func (s *service) registerSubmissions() {
 		Description: "Validates a payment receipt deletion request against Fatcorews.wsdl and returns a preview awaiting human confirmation.",
 	}, true, false, false, func(ctx context.Context, in *delPayIn) (*submissionOut, error) {
 		req := in.Body
-		return s.prepare("fatcorews", "DeletePayment", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (*efatura.SeriesResponse, *efatura.FatcoreResponse, error) {
+		return s.prepare("fatcorews", "DeletePayment", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (sendResult, error) {
 			r, err := c.DeletePayment(ctx, req)
 			if err != nil {
-				return nil, nil, err
+				return sendResult{}, err
 			}
-			return nil, &r, nil
+			return sendResult{fatcore: &r}, nil
+		})
+	})
+
+	// ---- DocumentosTransporte mutating operation (1) ----
+	type sendTransportIn struct {
+		Body efatura.SendTransportDocRequest
+	}
+	add(s, huma.Operation{
+		OperationID: "prepare-send-transport-doc",
+		Method:      http.MethodPost,
+		Path:        "/v1/submissions/transport/send",
+		Tags:        transportTags,
+		Summary:     "Prepare an AT DocumentosTransporte submission",
+		Description: "Validates a transport guide (GR, GT, GA, GC, GD) against documentosTransporte.wsdl and returns a preview awaiting human confirmation to obtain an ATDocCodeID.",
+	}, true, false, false, func(ctx context.Context, in *sendTransportIn) (*submissionOut, error) {
+		req := in.Body
+		return s.prepare("DocumentosTransporte", "envioDocumentoTransporte", req.MarshalXMLBody, func(ctx context.Context, c *efatura.Client) (sendResult, error) {
+			r, err := c.SendTransportDoc(ctx, req)
+			if err != nil {
+				return sendResult{}, err
+			}
+			return sendResult{transport: &r}, nil
 		})
 	})
 
@@ -535,8 +566,8 @@ func (s *service) registerSubmissions() {
 		sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), submitTimeout)
 		defer cancel()
 		s.log.Info("sending confirmed AT submission", "id", e.ID, "service", e.Service, "operation", e.Operation, "sha256", e.SHA256)
-		sr, fr, sendErr := e.send(sendCtx, c)
-		sub := s.submissions.finish(e.ID, sr, fr, sendErr)
+		res, sendErr := e.send(sendCtx, c)
+		sub := s.submissions.finish(e.ID, res, sendErr)
 		return &submissionOut{Body: sub}, nil
 	})
 }

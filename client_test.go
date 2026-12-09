@@ -179,6 +179,11 @@ func TestClientEndToEndMTLSAndAll13Operations(t *testing.T) {
 			io.WriteString(w, `<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body><ns2:anularSerieResponse xmlns:ns2="http://at.gov.pt/"><anularSerieResp><infoResultOper><codResultOper>2003</codResultOper><msgResultOper>Série anulada</msgResultOper></infoResultOper></anularSerieResp></ns2:anularSerieResponse></S:Body></S:Envelope>`)
 		case "consultarSeries":
 			io.WriteString(w, `<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body><ns2:consultarSeriesResponse xmlns:ns2="http://at.gov.pt/"><consultarSeriesResp><infoSerie><serie>A2026</serie><tipoSerie>N</tipoSerie><classeDoc>SI</classeDoc><tipoDoc>FT</tipoDoc><numInicialSeq>1</numInicialSeq><dataInicioPrevUtiliz>2026-01-01</dataInicioPrevUtiliz><meioProcessamento>PI</meioProcessamento><numCertSWFatur>1234</numCertSWFatur><codValidacaoSerie>JJJ12345</codValidacaoSerie><dataRegisto>2026-01-01</dataRegisto><estado>A</estado><dataEstado>2026-01-01T10:00:00</dataEstado><nifComunicou>599999993</nifComunicou></infoSerie><infoResultOper><codResultOper>2004</codResultOper><msgResultOper>Consulta efetuada</msgResultOper></infoResultOper></consultarSeriesResp></ns2:consultarSeriesResponse></S:Body></S:Envelope>`)
+		case "envioDocumentoTransporteRequestElem":
+			if got := r.Header.Get("SOAPAction"); got != `"`+efatura.TransportSOAPAction+`"` {
+				t.Errorf("unexpected Transport SOAPAction: %q", got)
+			}
+			io.WriteString(w, `<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body><ns2:envioDocumentoTransporteResponseElem xmlns:ns2="https://servicos.portaldasfinancas.gov.pt/sgdtws/documentosTransporte/"><ResponseStatus><ReturnCode>0</ReturnCode><ReturnMessage>Sucesso</ReturnMessage></ResponseStatus><DocumentNumber>GR A2026/1</DocumentNumber><ATCUD>JJJ12345-1</ATCUD><ATDocCodeID>AT987654321</ATDocCodeID></ns2:envioDocumentoTransporteResponseElem></S:Body></S:Envelope>`)
 		default:
 			respName := strings.TrimSuffix(op, "Request") + "Response"
 			io.WriteString(w, `<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body><`+respName+` xmlns="http://factemi.at.min_financas.pt/documents"><Response><CodigoResposta>0</CodigoResposta><Mensagem>Registo efetuado com sucesso</Mensagem><DataOperacao>2026-03-15T10:30:01</DataOperacao></Response></`+respName+`></S:Body></S:Envelope>`)
@@ -187,13 +192,14 @@ func TestClientEndToEndMTLSAndAll13Operations(t *testing.T) {
 
 	ts, tlsCfg := setupMTLSServer(t, handler)
 	client, err := efatura.NewClient(efatura.Config{
-		Environment: efatura.EnvTest,
-		SeriesURL:   ts.URL + "/SeriesWSService",
-		FatcoreURL:  ts.URL + "/fatcorews/ws/",
-		Username:    wantUser,
-		Password:    wantPass,
-		ATPublicKey: &atPriv.PublicKey,
-		TLSConfig:   tlsCfg,
+		Environment:  efatura.EnvTest,
+		SeriesURL:    ts.URL + "/SeriesWSService",
+		FatcoreURL:   ts.URL + "/fatcorews/ws/",
+		TransportURL: ts.URL + "/sgdtws/documentosTransporte/",
+		Username:     wantUser,
+		Password:     wantPass,
+		ATPublicKey:  &atPriv.PublicKey,
+		TLSConfig:    tlsCfg,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -301,8 +307,26 @@ func TestClientEndToEndMTLSAndAll13Operations(t *testing.T) {
 		t.Fatalf("DeletePayment = %+v, %v", resp, err)
 	}
 
-	if len(seen) != 13 {
-		t.Fatalf("expected all 13 operations to hit AT server, saw %d: %v", len(seen), seen)
+	// DocumentosTransporte (1 operation)
+	if resp, err := client.SendTransportDoc(ctx, efatura.SendTransportDocRequest{
+		TaxRegistrationNumber: "599999993",
+		CompanyName:           "Empresa Exemplo, Lda.",
+		CompanyAddress:        efatura.AddressPT{AddressDetail: "Rua A 1", City: "Lisboa", PostalCode: "1250-096", Country: "PT"},
+		DocumentNumber:        "GR A2026/1",
+		ATCUD:                 "JJJ12345-1",
+		MovementStatus:        "N",
+		MovementDate:          "2026-03-15",
+		MovementType:          "GR",
+		CustomerTaxID:         "999999990",
+		AddressFrom:           efatura.AddressPT{AddressDetail: "Rua A 1", City: "Lisboa", PostalCode: "1250-096", Country: "PT"},
+		MovementStartTime:     "2026-03-15T14:00:00",
+		Lines:                 []efatura.TransportLine{{ProductDescription: "Caixa", Quantity: "1", UnitOfMeasure: "UN", UnitPrice: "10.00"}},
+	}); err != nil || !resp.OK() || resp.ATDocCodeID != "AT987654321" {
+		t.Fatalf("SendTransportDoc = %+v, %v", resp, err)
+	}
+
+	if len(seen) != 14 {
+		t.Fatalf("expected all 14 operations to hit AT server, saw %d: %v", len(seen), seen)
 	}
 }
 

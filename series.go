@@ -361,7 +361,7 @@ func (c *Client) RegisterSeries(ctx context.Context, req RegisterSeriesRequest) 
 		return SeriesResponse{}, err
 	}
 	var out xmlRegisterSeriesResponse
-	if err := c.call(ctx, c.seriesURL, body, &out); err != nil {
+	if err := c.call(ctx, c.seriesURL, "", body, &out); err != nil {
 		return SeriesResponse{}, err
 	}
 	return out.Resp, nil
@@ -374,7 +374,7 @@ func (c *Client) FinalizeSeries(ctx context.Context, req FinalizeSeriesRequest) 
 		return SeriesResponse{}, err
 	}
 	var out xmlFinalizeSeriesResponse
-	if err := c.call(ctx, c.seriesURL, body, &out); err != nil {
+	if err := c.call(ctx, c.seriesURL, "", body, &out); err != nil {
 		return SeriesResponse{}, err
 	}
 	return out.Resp, nil
@@ -387,7 +387,7 @@ func (c *Client) CancelSeries(ctx context.Context, req CancelSeriesRequest) (Ser
 		return SeriesResponse{}, err
 	}
 	var out xmlCancelSeriesResponse
-	if err := c.call(ctx, c.seriesURL, body, &out); err != nil {
+	if err := c.call(ctx, c.seriesURL, "", body, &out); err != nil {
 		return SeriesResponse{}, err
 	}
 	return out.Resp, nil
@@ -400,7 +400,7 @@ func (c *Client) QuerySeries(ctx context.Context, req QuerySeriesRequest) (Query
 		return QuerySeriesResponse{}, err
 	}
 	var out xmlQuerySeriesResponse
-	if err := c.call(ctx, c.seriesURL, body, &out); err != nil {
+	if err := c.call(ctx, c.seriesURL, "", body, &out); err != nil {
 		return QuerySeriesResponse{}, err
 	}
 	if out.Resp.Series == nil {

@@ -27,6 +27,8 @@ type Config struct {
 	SeriesURL string
 	// FatcoreURL overrides the fatcorews endpoint (optional; useful for local tests or proxies).
 	FatcoreURL string
+	// TransportURL overrides the DocumentosTransporte endpoint (optional; useful for local tests or proxies).
+	TransportURL string
 	// Username is the AT Portal das Finanças sub-user identifier (e.g. "599999993/1").
 	Username string
 	// Password is the AT sub-user password. Never logged or included in errors.
@@ -46,13 +48,14 @@ type Config struct {
 // Client calls AT's SeriesWS and fatcorews SOAP 1.1 web services.
 // A Client is safe for concurrent use by multiple goroutines.
 type Client struct {
-	seriesURL  string
-	fatcoreURL string
-	username   string
-	password   string
-	atPubKey   *rsa.PublicKey
-	http       *http.Client
-	clock      func() time.Time
+	seriesURL    string
+	fatcoreURL   string
+	transportURL string
+	username     string
+	password     string
+	atPubKey     *rsa.PublicKey
+	http         *http.Client
+	clock        func() time.Time
 }
 
 // NewClient constructs a validated AT SOAP client.
@@ -61,12 +64,12 @@ func NewClient(cfg Config) (*Client, error) {
 	if env == "" {
 		env = EnvTest
 	}
-	var seriesURL, fatcoreURL string
+	var seriesURL, fatcoreURL, transportURL string
 	switch env {
 	case EnvTest:
-		seriesURL, fatcoreURL = SeriesTestURL, FatcoreTestURL
+		seriesURL, fatcoreURL, transportURL = SeriesTestURL, FatcoreTestURL, TransportTestURL
 	case EnvProd:
-		seriesURL, fatcoreURL = SeriesProdURL, FatcoreProdURL
+		seriesURL, fatcoreURL, transportURL = SeriesProdURL, FatcoreProdURL, TransportProdURL
 	default:
 		return nil, fmt.Errorf("efatura: unknown environment %q (use EnvTest or EnvProd)", env)
 	}
@@ -76,11 +79,17 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.FatcoreURL != "" {
 		fatcoreURL = cfg.FatcoreURL
 	}
+	if cfg.TransportURL != "" {
+		transportURL = cfg.TransportURL
+	}
 	if err := checkEndpointURL(seriesURL, cfg.AllowInsecureHTTP); err != nil {
 		return nil, fmt.Errorf("efatura: invalid SeriesURL: %w", err)
 	}
 	if err := checkEndpointURL(fatcoreURL, cfg.AllowInsecureHTTP); err != nil {
 		return nil, fmt.Errorf("efatura: invalid FatcoreURL: %w", err)
+	}
+	if err := checkEndpointURL(transportURL, cfg.AllowInsecureHTTP); err != nil {
+		return nil, fmt.Errorf("efatura: invalid TransportURL: %w", err)
 	}
 	if cfg.Username == "" {
 		return nil, errors.New("efatura: Username is required")
@@ -109,13 +118,14 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 
 	return &Client{
-		seriesURL:  seriesURL,
-		fatcoreURL: fatcoreURL,
-		username:   cfg.Username,
-		password:   cfg.Password,
-		atPubKey:   cfg.ATPublicKey,
-		http:       hc,
-		clock:      clk,
+		seriesURL:    seriesURL,
+		fatcoreURL:   fatcoreURL,
+		transportURL: transportURL,
+		username:     cfg.Username,
+		password:     cfg.Password,
+		atPubKey:     cfg.ATPublicKey,
+		http:         hc,
+		clock:        clk,
 	}, nil
 }
 
@@ -206,7 +216,7 @@ func BuildSOAPEnvelope(bodyXML []byte, tok UsernameToken) ([]byte, error) {
 	return append([]byte(xml.Header), b...), nil
 }
 
-func (c *Client) call(ctx context.Context, endpoint string, bodyXML []byte, dst any) error {
+func (c *Client) call(ctx context.Context, endpoint, soapAction string, bodyXML []byte, dst any) error {
 	tok, err := BuildUsernameToken(c.username, c.password, c.atPubKey, c.clock())
 	if err != nil {
 		return err
@@ -221,7 +231,7 @@ func (c *Client) call(ctx context.Context, endpoint string, bodyXML []byte, dst 
 		return fmt.Errorf("efatura: build HTTP request: %w", err)
 	}
 	req.Header.Set("Content-Type", "text/xml; charset=utf-8")
-	req.Header.Set("SOAPAction", `""`)
+	req.Header.Set("SOAPAction", `"`+soapAction+`"`)
 
 	resp, err := c.http.Do(req)
 	if err != nil {

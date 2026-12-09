@@ -36,12 +36,13 @@ func setupTestService(t *testing.T) (*httptest.Server, *fake.Server) {
 		t.Fatal(err)
 	}
 	client, err := efatura.NewClient(efatura.Config{
-		Environment: efatura.EnvTest,
-		SeriesURL:   atSrv.URL + "/SeriesWSService",
-		FatcoreURL:  atSrv.URL + "/fatcorews/ws/",
-		Username:    "599999993/1",
-		Password:    "fake-pass",
-		ATPublicKey: pub,
+		Environment:  efatura.EnvTest,
+		SeriesURL:    atSrv.URL + "/SeriesWSService",
+		FatcoreURL:   atSrv.URL + "/fatcorews/ws/",
+		TransportURL: atSrv.URL + "/sgdtws/documentosTransporte/",
+		Username:     "599999993/1",
+		Password:     "fake-pass",
+		ATPublicKey:  pub,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -326,5 +327,36 @@ func TestOfflineModeAndFatcoreConfirm(t *testing.T) {
 	_ = json.Unmarshal(raw, &sent)
 	if sent.Status != "sent" || sent.FatcoreResponse == nil || !sent.FatcoreResponse.OK() || f.Documents != 1 {
 		t.Fatalf("unexpected invoice confirmation: %+v (docs=%d)", sent, f.Documents)
+	}
+
+	// Prepare + confirm DocumentosTransporte -> returns ATDocCodeID.
+	tReq := efatura.SendTransportDocRequest{
+		TaxRegistrationNumber: "599999993",
+		CompanyName:           "Empresa Exemplo, Lda.",
+		CompanyAddress:        efatura.AddressPT{AddressDetail: "Rua A 1", City: "Lisboa", PostalCode: "1250-096", Country: "PT"},
+		DocumentNumber:        "GR A2026/1",
+		ATCUD:                 "JJJ12345-1",
+		MovementStatus:        "N",
+		MovementDate:          "2026-03-15",
+		MovementType:          "GR",
+		CustomerTaxID:         "999999990",
+		AddressFrom:           efatura.AddressPT{AddressDetail: "Rua A 1", City: "Lisboa", PostalCode: "1250-096", Country: "PT"},
+		MovementStartTime:     "2026-03-15T14:00:00",
+		Lines:                 []efatura.TransportLine{{ProductDescription: "Caixa", Quantity: "1", UnitOfMeasure: "UN", UnitPrice: "10.00"}},
+	}
+	resp, raw = doJSON(t, http.MethodPost, onSrv.URL+"/v1/submissions/transport/send", testReader, tReq)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("prepare transport = %d: %s", resp.StatusCode, raw)
+	}
+	var tSub Submission
+	_ = json.Unmarshal(raw, &tSub)
+	resp, raw = doJSON(t, http.MethodPost, onSrv.URL+tSub.ConfirmURL, testApprover, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("confirm transport = %d: %s", resp.StatusCode, raw)
+	}
+	var tSent Submission
+	_ = json.Unmarshal(raw, &tSent)
+	if tSent.Status != "sent" || tSent.TransportResponse == nil || !tSent.TransportResponse.OK() || tSent.TransportResponse.ATDocCodeID == "" {
+		t.Fatalf("unexpected transport confirmation: %+v", tSent)
 	}
 }

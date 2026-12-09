@@ -23,6 +23,8 @@ var (
 	reATCUD            = regexp.MustCompile(`^(0|[A-Za-z0-9]{8})-[1-9][0-9]{0,24}$`)
 	reISO2             = regexp.MustCompile(`^[A-Z]{2}$`)
 	reDigits           = regexp.MustCompile(`^[0-9]+$`)
+	rePostalCodePT     = regexp.MustCompile(`^[0-9]{4}-[0-9]{3}$`)
+	reDecimal          = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
 )
 
 // ValidNIF reports whether s is a syntactically valid 9-digit Portuguese NIF
@@ -208,4 +210,14 @@ func validBinaryIndicator(n int) bool {
 // validISO2 reports whether s is a 2-letter uppercase ISO country code.
 func validISO2(s string) bool {
 	return reISO2.MatchString(s)
+}
+
+// ValidPostalCodePT reports whether s matches documentosTransporte.wsdl PostalCodePT (NNNN-NNN).
+func ValidPostalCodePT(s string) bool {
+	return rePostalCodePT.MatchString(s)
+}
+
+// ValidDecimal reports whether s is a non-negative decimal (SAFdecimalType / SAFmonetaryType).
+func ValidDecimal(s string) bool {
+	return reDecimal.MatchString(s)
 }

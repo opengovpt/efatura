@@ -28,10 +28,12 @@ const (
 
 // Official AT SOAP web service endpoints.
 const (
-	SeriesProdURL  = "https://servicos.portaldasfinancas.gov.pt:422/SeriesWSService"
-	SeriesTestURL  = "https://servicos.portaldasfinancas.gov.pt:722/SeriesWSService"
-	FatcoreProdURL = "https://servicos.portaldasfinancas.gov.pt:423/fatcorews/ws/"
-	FatcoreTestURL = "https://servicos.portaldasfinancas.gov.pt:723/fatcorews/ws/"
+	SeriesProdURL    = "https://servicos.portaldasfinancas.gov.pt:422/SeriesWSService"
+	SeriesTestURL    = "https://servicos.portaldasfinancas.gov.pt:722/SeriesWSService"
+	FatcoreProdURL   = "https://servicos.portaldasfinancas.gov.pt:423/fatcorews/ws/"
+	FatcoreTestURL   = "https://servicos.portaldasfinancas.gov.pt:723/fatcorews/ws/"
+	TransportProdURL = "https://servicos.portaldasfinancas.gov.pt:401/sgdtws/documentosTransporte/"
+	TransportTestURL = "https://servicos.portaldasfinancas.gov.pt:701/sgdtws/documentosTransporte/"
 )
 
 // Protocol constants from the official AT WSDLs and Portaria n.º 195/2020.
@@ -51,6 +53,10 @@ const (
 	SeriesNS = "http://at.gov.pt/"
 	// FatcoreNS is the target namespace of Fatcorews.wsdl.
 	FatcoreNS = "http://factemi.at.min_financas.pt/documents"
+	// TransportNS is the target namespace (and SOAPAction) of documentosTransporte.wsdl.
+	TransportNS = "https://servicos.portaldasfinancas.gov.pt/sgdtws/documentosTransporte/"
+	// TransportSOAPAction is the SOAPAction header required by documentosTransporte.wsdl.
+	TransportSOAPAction = "https://servicos.portaldasfinancas.gov.pt/sgdtws/documentosTransporte/"
 )
 
 // Problem names one validation error on a request, document or QR code.

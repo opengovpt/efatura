@@ -1072,7 +1072,7 @@ func (req DeletePaymentRequest) MarshalXMLBody() ([]byte, error) {
 
 func (c *Client) callFatcore(ctx context.Context, body []byte) (FatcoreResponse, error) {
 	var out xmlFatcoreResponseEnvelope
-	if err := c.call(ctx, c.fatcoreURL, body, &out); err != nil {
+	if err := c.call(ctx, c.fatcoreURL, "", body, &out); err != nil {
 		return FatcoreResponse{}, err
 	}
 	return out.Response, nil

@@ -5,6 +5,7 @@ Go toolkit for Portugal's Autoridade Tributária e Aduaneira (AT) invoicing and 
 - **Core Go library (`github.com/opengovpt/efatura`)** — dependency-free (`go 1.22`, stdlib only):
   - **SeriesWS** (`Comunicacao_Series.wsdl`, `http://at.gov.pt/`): `RegisterSeries`, `FinalizeSeries`, `CancelSeries`, `QuerySeries` (ATCUD series communication).
   - **fatcorews** (`Fatcorews.wsdl`, `http://factemi.at.min_financas.pt/documents`): all 9 SOAP operations (`RegisterInvoice`, `ChangeInvoiceStatus`, `DeleteInvoice`, `RegisterWork`, `ChangeWorkStatus`, `DeleteWork`, `RegisterPayment`, `ChangePaymentStatus`, `DeletePayment`).
+  - **DocumentosTransporte** (`documentosTransporte.wsdl`, `https://servicos.portaldasfinancas.gov.pt/sgdtws/documentosTransporte/`): `SendTransportDoc` (`GR`, `GT`, `GA`, `GC`, `GD`) to obtain AT's `ATDocCodeID` (ports 701 / 401).
   - **Portaria n.º 195/2020**: `FormatATCUD`, `ValidATCUD`, and fiscal `QRCode` validation, encoding (`Encode`) and parsing (`ParseQRCode`).
   - **AT WS-Security & mTLS**: per-request AES-128-ECB-PKCS7 + RSA-PKCS1v15 `UsernameToken` encryption, PEM/DER `ChavePublicaAT.cer` parsing, and TLS 1.2+ mutual TLS helpers.
   - **Official AT code tables & validators**: `ValidNIF` (prefix + mod-11), VAT exemption M-codes (`M01`–`M99`), SAF-T PT versions, document classes/types, and structured `Problems` validation before any XML or network call.

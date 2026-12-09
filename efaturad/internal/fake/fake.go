@@ -125,6 +125,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleCancelSeries(w, env.Body.Raw)
 	case "consultarSeries":
 		s.handleQuerySeries(w, env.Body.Raw)
+	case "envioDocumentoTransporteRequestElem":
+		s.handleTransportDoc(w, env.Body.Raw)
 	case "RegisterInvoiceRequest", "ChangeInvoiceStatusRequest", "DeleteInvoiceRequest",
 		"RegisterWorkRequest", "ChangeWorkStatusRequest", "DeleteWorkRequest",
 		"RegisterPaymentRequest", "ChangePaymentStatusRequest", "DeletePaymentRequest":
@@ -314,6 +316,38 @@ func (s *Server) handleQuerySeries(w http.ResponseWriter, body []byte) {
 			Series: matched,
 			Result: efatura.OperationResult{Code: 2004, Message: "Consulta efetuada com sucesso"},
 		},
+	})
+	writeSOAP(w, string(b))
+}
+
+func (s *Server) handleTransportDoc(w http.ResponseWriter, body []byte) {
+	var in struct {
+		DocumentNumber string `xml:"DocumentNumber"`
+		ATCUD          string `xml:"ATCUD"`
+	}
+	if err := xml.Unmarshal(body, &in); err != nil {
+		writeFault(w, "S:Client", "invalid envioDocumentoTransporte body")
+		return
+	}
+	s.mu.Lock()
+	s.Documents++
+	code := fmt.Sprintf("ATFAKE%06d", s.Documents)
+	s.mu.Unlock()
+
+	type resp struct {
+		XMLName        xml.Name                          `xml:"ns2:envioDocumentoTransporteResponseElem"`
+		Xmlns          string                            `xml:"xmlns:ns2,attr"`
+		ResponseStatus []efatura.TransportResponseStatus `xml:"ResponseStatus"`
+		DocumentNumber string                            `xml:"DocumentNumber"`
+		ATCUD          string                            `xml:"ATCUD"`
+		ATDocCodeID    string                            `xml:"ATDocCodeID"`
+	}
+	b, _ := xml.Marshal(resp{
+		Xmlns:          efatura.TransportNS,
+		ResponseStatus: []efatura.TransportResponseStatus{{ReturnCode: 0, ReturnMessage: "Documento de transporte comunicado com sucesso"}},
+		DocumentNumber: in.DocumentNumber,
+		ATCUD:          in.ATCUD,
+		ATDocCodeID:    code,
 	})
 	writeSOAP(w, string(b))
 }

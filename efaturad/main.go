@@ -83,6 +83,7 @@ func serve(ctx context.Context, log *slog.Logger, args []string) error {
 	offline := fs.Bool("offline", false, "run without AT credentials (offline tools, code lists, and XML previews only)")
 	seriesURL := fs.String("series-url", "", "override AT SeriesWS endpoint URL (e.g. efaturad fake)")
 	fatcoreURL := fs.String("fatcore-url", "", "override AT fatcorews endpoint URL (e.g. efaturad fake)")
+	transportURL := fs.String("transport-url", "", "override AT DocumentosTransporte endpoint URL (e.g. efaturad fake)")
 	_ = fs.Parse(args)
 
 	reader, approver, err := readTokens()
@@ -131,13 +132,14 @@ func serve(ctx context.Context, log *slog.Logger, args []string) error {
 			tlsCfg = efatura.ClientTLSConfig(cliCert, nil)
 		}
 		client, err = efatura.NewClient(efatura.Config{
-			Environment: env,
-			SeriesURL:   *seriesURL,
-			FatcoreURL:  *fatcoreURL,
-			Username:    user,
-			Password:    pass,
-			ATPublicKey: pubKey,
-			TLSConfig:   tlsCfg,
+			Environment:  env,
+			SeriesURL:    *seriesURL,
+			FatcoreURL:   *fatcoreURL,
+			TransportURL: *transportURL,
+			Username:     user,
+			Password:     pass,
+			ATPublicKey:  pubKey,
+			TLSConfig:    tlsCfg,
 		})
 		if err != nil {
 			return err

@@ -140,6 +140,22 @@ var PaymentStatuses = []Code{
 	{"A", "Anulado"},
 }
 
+// MovementTypes are the allowed MovementType values in documentosTransporte.wsdl.
+var MovementTypes = []Code{
+	{"GR", "Guia de remessa"},
+	{"GT", "Guia de transporte"},
+	{"GA", "Guia de movimentação de ativos fixos próprios"},
+	{"GC", "Guia de consignação"},
+	{"GD", "Guia ou nota de devolução"},
+}
+
+// MovementStatuses are the allowed MovementStatus values in documentosTransporte.wsdl.
+var MovementStatuses = []Code{
+	{"N", "Normal"},
+	{"T", "Por conta de terceiros"},
+	{"A", "Documento anulado"},
+}
+
 // DebitCreditIndicators are the allowed DebitCreditIndicator values in Fatcorews.wsdl.
 var DebitCreditIndicators = []Code{
 	{"D", "Débito"},
@@ -240,6 +256,8 @@ var allLists = map[string][]Code{
 	"new_invoice_statuses":    NewInvoiceStatuses,
 	"work_statuses":           WorkStatuses,
 	"payment_statuses":        PaymentStatuses,
+	"movement_types":          MovementTypes,
+	"movement_statuses":       MovementStatuses,
 	"debit_credit_indicators": DebitCreditIndicators,
 	"tax_types":               TaxTypes,
 	"tax_codes":               TaxCodes,

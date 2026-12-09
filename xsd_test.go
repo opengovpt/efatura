@@ -31,12 +31,15 @@ func TestTheSchemas(t *testing.T) {
 
 	seriesWSDL := findWSDL(t, dir, "Comunicacao_Series")
 	fatcoreWSDL := findWSDL(t, dir, "Fatcorews")
+	transportWSDL := findWSDL(t, dir, "DocumentosTransporte")
 
 	tmp := t.TempDir()
 	seriesXSD := filepath.Join(tmp, "series.xsd")
 	fatcoreXSD := filepath.Join(tmp, "fatcorews.xsd")
+	transportXSD := filepath.Join(tmp, "transport.xsd")
 	extractSchema(t, seriesWSDL, seriesXSD)
 	extractSchema(t, fatcoreWSDL, fatcoreXSD)
+	extractSchema(t, transportWSDL, transportXSD)
 
 	validate := func(t *testing.T, xsdPath string, xmlBytes []byte, wantValid bool) {
 		t.Helper()
@@ -382,6 +385,61 @@ func TestTheSchemas(t *testing.T) {
 			t.Fatal(err)
 		}
 		validate(t, fatcoreXSD, b, true)
+	})
+
+	// ---- DocumentosTransporte (1 operation) ----
+	t.Run("DocumentosTransporte/SendTransportDoc", func(t *testing.T) {
+		b, err := efatura.SendTransportDocRequest{
+			TaxRegistrationNumber: "599999993",
+			CompanyName:           "Empresa Exemplo, Lda.",
+			CompanyAddress: efatura.AddressPT{
+				AddressDetail: "Rua da Liberdade 10",
+				City:          "Lisboa",
+				PostalCode:    "1250-096",
+				Country:       "PT",
+			},
+			DocumentNumber: "GR A2026/1",
+			ATCUD:          "JJJ12345-1",
+			MovementStatus: "N",
+			MovementDate:   "2026-03-15",
+			MovementType:   "GR",
+			CustomerTaxID:  "999999990",
+			CustomerName:   "Consumidor Final",
+			AddressTo: &efatura.AddressPT{
+				AddressDetail: "Av. da Boavista 100",
+				City:          "Porto",
+				PostalCode:    "4100-112",
+				Country:       "PT",
+			},
+			AddressFrom: efatura.AddressPT{
+				AddressDetail: "Rua da Liberdade 10",
+				City:          "Lisboa",
+				PostalCode:    "1250-096",
+				Country:       "PT",
+			},
+			MovementStartTime: "2026-03-15T14:00:00",
+			VehicleID:         "AA-00-AA",
+			Lines: []efatura.TransportLine{{
+				OrderReferences:    []efatura.TransportOrderReference{{OriginatingON: "NE 2026/1"}},
+				ProductDescription: "Equipamento informático",
+				Quantity:           "2",
+				UnitOfMeasure:      "UN",
+				UnitPrice:          "150.00",
+			}},
+		}.MarshalXMLBody()
+		if err != nil {
+			t.Fatal(err)
+		}
+		validate(t, transportXSD, b, true)
+
+		// Negative control 1: qualifying child elements must fail (elementFormDefault is unqualified).
+		badQual := bytes.ReplaceAll(b, []byte("<ns0:envioDocumentoTransporteRequestElem xmlns:ns0="), []byte("<envioDocumentoTransporteRequestElem xmlns="))
+		badQual = bytes.ReplaceAll(badQual, []byte("</ns0:envioDocumentoTransporteRequestElem>"), []byte("</envioDocumentoTransporteRequestElem>"))
+		validate(t, transportXSD, badQual, false)
+
+		// Negative control 2: uppercase AddressDetail must fail (WSDL spells Addressdetail).
+		badSpell := bytes.Replace(b, []byte("Addressdetail"), []byte("AddressDetail"), 2)
+		validate(t, transportXSD, badSpell, false)
 	})
 }
 
