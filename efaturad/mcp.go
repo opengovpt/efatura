@@ -21,6 +21,9 @@ func stdio(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
 	address := fs.String("url", "http://127.0.0.1:8080/mcp", "the running efaturad's MCP address")
 	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		return errors.New("mcp takes no positional arguments")
+	}
 
 	token := os.Getenv("EFATURAD_TOKEN")
 	_ = os.Unsetenv("EFATURAD_TOKEN")
@@ -63,8 +66,13 @@ func checkMCPURL(raw string) error {
 func relay(ctx context.Context, endpoint, token string, t mcp.Transport) error {
 	client := mcp.NewClient(&mcp.Implementation{Name: "efaturad-mcp", Version: version()}, nil)
 	cs, err := client.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint:   endpoint,
-		HTTPClient: &http.Client{Transport: bearerTransport{token: token}},
+		Endpoint: endpoint,
+		HTTPClient: &http.Client{
+			Transport: bearerTransport{token: token},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}, nil)
 	if err != nil {
 		return err

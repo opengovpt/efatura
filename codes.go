@@ -33,6 +33,7 @@ var SeriesDocTypesByClass = map[string][]Code{
 		{"GR", "Guia de remessa"},
 		{"GT", "Guia de transporte"},
 		{"GA", "Guia de movimentação de ativos fixos próprios"},
+		{"GC", "Guia de consignação"},
 		{"GD", "Guia ou nota de devolução"},
 	},
 	"WD": {

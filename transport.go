@@ -3,8 +3,8 @@ package efatura
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
-	"unicode/utf8"
 )
 
 // DocumentosTransporte (documentosTransporte.wsdl, namespace
@@ -22,11 +22,11 @@ type AddressPT struct {
 }
 
 func (a AddressPT) check(ps *Problems, prefix string) {
-	if a.AddressDetail != "" && utf8.RuneCountInString(a.AddressDetail) > 210 {
-		ps.add(prefix+".AddressDetail", "must be 1..210 characters")
+	if a.AddressDetail != "" && !validText(a.AddressDetail, 1, 210) {
+		ps.add(prefix+".AddressDetail", "must be 1..210 printable characters")
 	}
-	if a.City != "" && utf8.RuneCountInString(a.City) > 50 {
-		ps.add(prefix+".City", "must be 1..50 characters")
+	if a.City != "" && !validText(a.City, 1, 50) {
+		ps.add(prefix+".City", "must be 1..50 printable characters")
 	}
 	if a.PostalCode != "" && !ValidPostalCodePT(a.PostalCode) {
 		ps.add(prefix+".PostalCode", "must match NNNN-NNN (e.g. 1250-096)")
@@ -52,18 +52,18 @@ type TransportLine struct {
 
 func (l TransportLine) check(ps *Problems, prefix string) {
 	for i, o := range l.OrderReferences {
-		if o.OriginatingON != "" && utf8.RuneCountInString(o.OriginatingON) > 60 {
-			ps.add(fmt.Sprintf("%s.OrderReferences[%d].OriginatingON", prefix, i), "must be 1..60 characters")
+		if o.OriginatingON != "" && !validText(o.OriginatingON, 1, 60) {
+			ps.add(fmt.Sprintf("%s.OrderReferences[%d].OriginatingON", prefix, i), "must be 1..60 printable characters")
 		}
 	}
-	if l.ProductDescription == "" || utf8.RuneCountInString(l.ProductDescription) > 200 {
-		ps.add(prefix+".ProductDescription", "must be 1..200 characters")
+	if !validText(l.ProductDescription, 1, 200) {
+		ps.add(prefix+".ProductDescription", "must be 1..200 printable characters")
 	}
 	if !ValidDecimal(l.Quantity) {
 		ps.add(prefix+".Quantity", "must be a non-negative decimal")
 	}
-	if l.UnitOfMeasure == "" || utf8.RuneCountInString(l.UnitOfMeasure) > 20 {
-		ps.add(prefix+".UnitOfMeasure", "must be 1..20 characters")
+	if !validText(l.UnitOfMeasure, 1, 20) {
+		ps.add(prefix+".UnitOfMeasure", "must be 1..20 printable characters")
 	}
 	if !ValidDecimal(l.UnitPrice) {
 		ps.add(prefix+".UnitPrice", "must be a non-negative monetary decimal")
@@ -99,18 +99,21 @@ func (req SendTransportDocRequest) Check() error {
 	if !ValidNIF(req.TaxRegistrationNumber) {
 		ps.add("TaxRegistrationNumber", "must be a valid 9-digit Portuguese NIF")
 	}
-	if req.CompanyName == "" || utf8.RuneCountInString(req.CompanyName) > 100 {
-		ps.add("CompanyName", "must be 1..100 characters")
+	if !validText(req.CompanyName, 1, 100) {
+		ps.add("CompanyName", "must be 1..100 printable characters")
 	}
 	req.CompanyAddress.check(&ps, "CompanyAddress")
-	if !ValidDocumentNo(req.DocumentNumber) {
+	docOK := ValidDocumentNo(req.DocumentNumber)
+	if !docOK {
 		ps.add("DocumentNumber", "must match '<Type> <Series>/<Number>' (1..60 chars)")
 	}
 	if !ValidATCUD(req.ATCUD) {
 		ps.add("ATCUD", "must match '<ValidationCode>-<Seq>' (or '0-<Seq>')")
+	} else if docOK && !atcudMatchesDocNo(req.ATCUD, req.DocumentNumber) {
+		ps.add("ATCUD", "sequence number must match the sequence number in DocumentNumber")
 	}
-	if req.ATDocCodeID != "" && utf8.RuneCountInString(req.ATDocCodeID) > 200 {
-		ps.add("ATDocCodeID", "must be at most 200 characters")
+	if req.ATDocCodeID != "" && !validText(req.ATDocCodeID, 1, 200) {
+		ps.add("ATDocCodeID", "must be 1..200 printable characters")
 	}
 	if _, ok := Find(MovementStatuses, req.MovementStatus); !ok {
 		ps.add("MovementStatus", "must be one of N, T, A")
@@ -124,17 +127,17 @@ func (req SendTransportDocRequest) Check() error {
 	if req.CustomerTaxID != "" && req.SupplierTaxID != "" {
 		ps.add("CustomerTaxID", "set either CustomerTaxID or SupplierTaxID, not both")
 	}
-	if req.CustomerTaxID != "" && utf8.RuneCountInString(req.CustomerTaxID) > 20 {
-		ps.add("CustomerTaxID", "must be 1..20 characters")
+	if req.CustomerTaxID != "" && !validText(req.CustomerTaxID, 1, 20) {
+		ps.add("CustomerTaxID", "must be 1..20 printable characters")
 	}
-	if req.SupplierTaxID != "" && utf8.RuneCountInString(req.SupplierTaxID) > 20 {
-		ps.add("SupplierTaxID", "must be 1..20 characters")
+	if req.SupplierTaxID != "" && !validText(req.SupplierTaxID, 1, 20) {
+		ps.add("SupplierTaxID", "must be 1..20 printable characters")
 	}
 	if req.CustomerAddress != nil {
 		req.CustomerAddress.check(&ps, "CustomerAddress")
 	}
-	if req.CustomerName != "" && utf8.RuneCountInString(req.CustomerName) > 100 {
-		ps.add("CustomerName", "must be at most 100 characters")
+	if req.CustomerName != "" && !validText(req.CustomerName, 1, 100) {
+		ps.add("CustomerName", "must be 1..100 printable characters")
 	}
 	if req.AddressTo != nil {
 		req.AddressTo.check(&ps, "AddressTo")
@@ -146,8 +149,8 @@ func (req SendTransportDocRequest) Check() error {
 	if !ValidDateTime(req.MovementStartTime) {
 		ps.add("MovementStartTime", "must be a valid xsd:dateTime (YYYY-MM-DDTHH:MM:SS)")
 	}
-	if req.VehicleID != "" && utf8.RuneCountInString(req.VehicleID) > 32 {
-		ps.add("VehicleID", "must be at most 32 characters")
+	if req.VehicleID != "" && !validText(req.VehicleID, 1, 32) {
+		ps.add("VehicleID", "must be 1..32 printable characters")
 	}
 	if len(req.Lines) == 0 {
 		ps.add("Lines", "at least one Line is required")
@@ -225,6 +228,18 @@ type TransportResponse struct {
 	ATDocCodeID    string                    `xml:"ATDocCodeID,omitempty" json:"atDocCodeID,omitempty"`
 }
 
+type xmlTransportResponseStatus struct {
+	ReturnCode    *string `xml:"ReturnCode"`
+	ReturnMessage string  `xml:"ReturnMessage"`
+}
+
+type xmlTransportResponse struct {
+	ResponseStatus []xmlTransportResponseStatus `xml:"ResponseStatus"`
+	DocumentNumber string                       `xml:"DocumentNumber"`
+	ATCUD          string                       `xml:"ATCUD"`
+	ATDocCodeID    string                       `xml:"ATDocCodeID"`
+}
+
 // OK reports whether AT returned at least one status and every ReturnCode is 0.
 func (r TransportResponse) OK() bool {
 	if len(r.ResponseStatus) == 0 {
@@ -238,6 +253,35 @@ func (r TransportResponse) OK() bool {
 	return true
 }
 
+// SendTransportXML sends a pre-marshaled DocumentosTransporte SOAP Body XML directly to AT
+// without re-marshaling, failing closed if ResponseStatus or ReturnCode is missing.
+func (c *Client) SendTransportXML(ctx context.Context, body []byte) (TransportResponse, error) {
+	var raw xmlTransportResponse
+	if err := c.call(ctx, c.transportURL, TransportSOAPAction, "envioDocumentoTransporteResponseElem", body, &raw); err != nil {
+		return TransportResponse{}, err
+	}
+	if len(raw.ResponseStatus) == 0 {
+		return TransportResponse{}, errors.New("efatura: AT DocumentosTransporte response missing ResponseStatus")
+	}
+	statuses := make([]TransportResponseStatus, len(raw.ResponseStatus))
+	for i, s := range raw.ResponseStatus {
+		code, err := parseRequiredXMLInt(s.ReturnCode, "ReturnCode")
+		if err != nil {
+			return TransportResponse{}, err
+		}
+		statuses[i] = TransportResponseStatus{
+			ReturnCode:    code,
+			ReturnMessage: s.ReturnMessage,
+		}
+	}
+	return TransportResponse{
+		ResponseStatus: statuses,
+		DocumentNumber: raw.DocumentNumber,
+		ATCUD:          raw.ATCUD,
+		ATDocCodeID:    raw.ATDocCodeID,
+	}, nil
+}
+
 // SendTransportDoc submits a transport document (GR, GT, GA, GC, GD) to AT DocumentosTransporte
 // to obtain an ATDocCodeID.
 func (c *Client) SendTransportDoc(ctx context.Context, req SendTransportDocRequest) (TransportResponse, error) {
@@ -245,12 +289,5 @@ func (c *Client) SendTransportDoc(ctx context.Context, req SendTransportDocReque
 	if err != nil {
 		return TransportResponse{}, err
 	}
-	var out TransportResponse
-	if err := c.call(ctx, c.transportURL, TransportSOAPAction, body, &out); err != nil {
-		return TransportResponse{}, err
-	}
-	if out.ResponseStatus == nil {
-		out.ResponseStatus = []TransportResponseStatus{}
-	}
-	return out, nil
+	return c.SendTransportXML(ctx, body)
 }

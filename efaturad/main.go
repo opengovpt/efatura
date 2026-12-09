@@ -24,7 +24,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 
@@ -85,6 +84,9 @@ func serve(ctx context.Context, log *slog.Logger, args []string) error {
 	fatcoreURL := fs.String("fatcore-url", "", "override AT fatcorews endpoint URL (e.g. efaturad fake)")
 	transportURL := fs.String("transport-url", "", "override AT DocumentosTransporte endpoint URL (e.g. efaturad fake)")
 	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		return errors.New("serve takes no positional arguments")
+	}
 
 	reader, approver, err := readTokens()
 	if err != nil {
@@ -155,7 +157,13 @@ func listen(ctx context.Context, log *slog.Logger, addr string, h http.Handler) 
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      submitTimeout + 15*time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -179,6 +187,9 @@ func openapi(args []string) error {
 	v30 := fs.Bool("3.0", false, "write OpenAPI 3.0.3 instead of 3.1")
 	server := fs.String("server", "", "efaturad's public URL for the OpenAPI servers block")
 	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		return errors.New("openapi takes no positional arguments")
+	}
 
 	s, _ := newService(nil, efatura.EnvTest, "reader", "approver", slog.New(slog.DiscardHandler))
 	if *server != "" {
@@ -208,19 +219,39 @@ func runFake(ctx context.Context, log *slog.Logger, args []string) error {
 	addr := fs.String("addr", "127.0.0.1:8081", "address to listen on")
 	user := fs.String("user", "599999993/1", "expected AT sub-user")
 	pass := fs.String("password", "demo", "expected AT password")
-	certOut := fs.String("cert-out", filepath.Join(os.TempDir(), "efaturad-fake-at.cer"), "where to write the fake AT RSA public key certificate")
+	certOut := fs.String("cert-out", "", "where to write the fake AT RSA public key certificate (default: unique temp file)")
 	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		return errors.New("fake takes no positional arguments")
+	}
 
 	f, err := fake.New(*user, *pass)
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(*certOut, f.CertPEM, 0o600); err != nil {
-		return fmt.Errorf("write fake AT cert: %w", err)
+	certPath := *certOut
+	if certPath == "" {
+		tf, err := os.CreateTemp("", "efaturad-fake-at-*.cer")
+		if err != nil {
+			return fmt.Errorf("create temp fake AT cert: %w", err)
+		}
+		certPath = tf.Name()
+		if _, err := tf.Write(f.CertPEM); err != nil {
+			_ = tf.Close()
+			return fmt.Errorf("write fake AT cert: %w", err)
+		}
+		if err := tf.Close(); err != nil {
+			return fmt.Errorf("close fake AT cert: %w", err)
+		}
+		defer os.Remove(certPath)
+	} else {
+		if err := os.WriteFile(certPath, f.CertPEM, 0o600); err != nil {
+			return fmt.Errorf("write fake AT cert: %w", err)
+		}
 	}
 	log.Info("fake AT SOAP server ready",
 		"url", "http://"+*addr,
 		"user", *user,
-		"cert", *certOut)
+		"cert", certPath)
 	return listen(ctx, log, *addr, f)
 }

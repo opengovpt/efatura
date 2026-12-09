@@ -2,20 +2,20 @@ package efatura
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 )
 
 // QRCode represents a Portuguese fiscal QR code payload per Portaria n.º 195/2020
-// and AT's "Especificações Técnicas — Código QR".
+// and AT's "Especificações Técnicas — Código QR" (v1.1).
 type QRCode struct {
 	IssuerNIF       string       `json:"issuerNIF"`                // A: Issuer 9-digit NIF
 	CustomerNIF     string       `json:"customerNIF"`              // B: Customer NIF (or 999999990)
 	CustomerCountry string       `json:"customerCountry"`          // C: ISO-2 country code or Desconhecido
-	DocType         string       `json:"docType"`                  // D: Document type (FT, FR, FS, NC, ND, ...)
-	DocStatus       string       `json:"docStatus"`                // E: Document status (N, A, F, S)
-	DocDate         string       `json:"docDate"`                  // F: Document date (YYYYMMDD or YYYY-MM-DD)
+	DocType         string       `json:"docType"`                  // D: Document type (FT, FS, FR, NC, ND, GR, GT, GA, GC, GD, RC, ...)
+	DocStatus       string       `json:"docStatus"`                // E: Document status (N, A, F, S, T, R)
+	DocDate         string       `json:"docDate"`                  // F: Document date (YYYYMMDD or YYYY-MM-DD; wire format is YYYYMMDD)
 	DocID           string       `json:"docID"`                    // G: Unique document number (e.g. "FT A2026/1")
 	ATCUD           string       `json:"atcud"`                    // H: ATCUD (<ValidationCode>-<Seq>)
 	TaxSpaces       []QRTaxSpace `json:"taxSpaces"`                // I, J, K: 1..3 fiscal spaces
@@ -25,7 +25,7 @@ type QRCode struct {
 	GrossTotal      string       `json:"grossTotal"`               // O: Document gross total
 	WithholdingTax  string       `json:"withholdingTax,omitempty"` // P: Withholding tax
 	Hash            string       `json:"hash"`                     // Q: 4 hash characters (or "0")
-	CertNumber      int          `json:"certNumber"`               // R: AT software certificate number (0 if none)
+	CertNumber      int          `json:"certNumber"`               // R: AT software certificate number (0..9999)
 	OtherInfo       string       `json:"otherInfo,omitempty"`      // S: Optional extra info (max 65 chars)
 }
 
@@ -41,24 +41,45 @@ type QRTaxSpace struct {
 	NormalTax        string `json:"normalTax,omitempty"`        // 8: Normal-rate VAT total
 }
 
-var validQRDocTypes = func() map[string]bool {
-	m := make(map[string]bool)
-	for _, list := range SeriesDocTypesByClass {
-		for _, c := range list {
+var (
+	reQRCertNumber = regexp.MustCompile(`^(0|[1-9][0-9]{0,3})$`)
+
+	// Per AT QR Code Technical Specification v1.1:
+	// D follows InvoiceType, MovementType, WorkType or PaymentType.
+	validQRDocTypes = func() map[string]bool {
+		m := make(map[string]bool)
+		for _, list := range SeriesDocTypesByClass {
+			for _, c := range list {
+				m[c.Code] = true
+			}
+		}
+		for _, c := range InvoiceTypes {
 			m[c.Code] = true
 		}
+		for _, c := range MovementTypes {
+			m[c.Code] = true
+		}
+		for _, c := range WorkTypes {
+			m[c.Code] = true
+		}
+		for _, c := range PaymentTypes {
+			m[c.Code] = true
+		}
+		return m
+	}()
+
+	// Per AT QR Code Technical Specification v1.1:
+	// E follows InvoiceStatus (N, A, F, S, R), MovementStatus (N, T, A, F, R),
+	// WorkStatus (N, A, F), or PaymentStatus (N, A).
+	validQRDocStatuses = map[string]bool{
+		"N": true,
+		"A": true,
+		"F": true,
+		"S": true,
+		"T": true,
+		"R": true,
 	}
-	for _, c := range InvoiceTypes {
-		m[c.Code] = true
-	}
-	for _, c := range WorkTypes {
-		m[c.Code] = true
-	}
-	for _, c := range PaymentTypes {
-		m[c.Code] = true
-	}
-	return m
-}()
+)
 
 func normalizeQRDate(s string) (string, bool) {
 	if len(s) == 8 && reDigits.MatchString(s) {
@@ -92,14 +113,14 @@ func formatQRMonetary(s string) (string, bool) {
 	return s + ".00", true
 }
 
-// Check validates q against Portaria n.º 195/2020 and AT's QR code technical specification.
+// Check validates q against Portaria n.º 195/2020 and AT's QR code technical specification v1.1.
 func (q QRCode) Check() error {
 	var ps Problems
 	if !ValidNIF(q.IssuerNIF) {
 		ps.add("IssuerNIF", "must be a valid 9-digit Portuguese NIF")
 	}
-	if q.CustomerNIF == "" || utf8.RuneCountInString(q.CustomerNIF) > 30 || strings.ContainsAny(q.CustomerNIF, "*:") {
-		ps.add("CustomerNIF", "must be 1..30 characters without '*' or ':'")
+	if !validText(q.CustomerNIF, 1, 30) || strings.ContainsAny(q.CustomerNIF, "*:") {
+		ps.add("CustomerNIF", "must be 1..30 printable characters without '*' or ':'")
 	} else if q.CustomerCountry == "PT" && !ValidNIF(q.CustomerNIF) {
 		ps.add("CustomerNIF", "must be a valid 9-digit Portuguese NIF when CustomerCountry is PT")
 	}
@@ -107,19 +128,23 @@ func (q QRCode) Check() error {
 		ps.add("CustomerCountry", "must be an ISO-2 country code or Desconhecido")
 	}
 	if !validQRDocTypes[q.DocType] {
-		ps.add("DocType", "must be a valid AT document type (e.g. FT, FS, FR, NC, ND, RC)")
+		ps.add("DocType", "must be a valid AT document type (e.g. FT, FS, FR, NC, ND, GR, GT, GA, GC, GD, RC)")
 	}
-	if _, ok := Find(InvoiceStatuses, q.DocStatus); !ok {
-		ps.add("DocStatus", "must be one of N, A, F, S")
+	if !validQRDocStatuses[q.DocStatus] {
+		ps.add("DocStatus", "must be one of N, A, F, S, T, R")
 	}
 	if _, ok := normalizeQRDate(q.DocDate); !ok {
 		ps.add("DocDate", "must be a valid date in YYYYMMDD or YYYY-MM-DD format")
 	}
-	if !ValidDocumentNo(q.DocID) || strings.ContainsAny(q.DocID, "*:") {
-		ps.add("DocID", "must match '<Type> <Series>/<Number>' without '*' or ':'")
+	docIDOK := ValidDocumentNo(q.DocID) && !strings.ContainsAny(q.DocID, "*:")
+	if !docIDOK {
+		ps.add("DocID", "must match '<Type> <Series>/<Number>' without control chars, '*' or ':'")
 	}
-	if !ValidATCUD(q.ATCUD) {
+	atcudOK := ValidATCUD(q.ATCUD)
+	if !atcudOK {
 		ps.add("ATCUD", "must match '<ValidationCode>-<Seq>' (or '0-<Seq>')")
+	} else if docIDOK && !atcudMatchesDocNo(q.ATCUD, q.DocID) {
+		ps.add("ATCUD", "sequence number must match the sequence number in DocID")
 	}
 	if len(q.TaxSpaces) < 1 || len(q.TaxSpaces) > 3 {
 		ps.add("TaxSpaces", "must have between 1 and 3 fiscal spaces (I, J, K)")
@@ -133,8 +158,11 @@ func (q QRCode) Check() error {
 			if i > 0 && ts.Region == "0" {
 				ps.add(p+".Region", "additional tax spaces (J, K) cannot use region \"0\"")
 			}
+			if i > 0 && q.TaxSpaces[0].Region == "0" {
+				ps.add(p+".Region", "additional tax spaces (J, K) are not permitted when I1 is \"0\"")
+			}
 			if seenRegions[ts.Region] {
-				ps.add(p+".Region", "duplicate tax space region "+ts.Region)
+				ps.add(p+".Region", "duplicate tax space region")
 			}
 			seenRegions[ts.Region] = true
 		}
@@ -164,16 +192,15 @@ func (q QRCode) Check() error {
 	}
 	checkOptMonetary(&ps, "WithholdingTax", q.WithholdingTax)
 	if !ValidHashCharacters(q.Hash) || strings.ContainsAny(q.Hash, "*:") {
-		ps.add("Hash", "must be \"0\" or 4 characters without '^', '*' or ':'")
+		ps.add("Hash", "must be \"0\" or 4 printable characters without '^', '*' or ':'")
 	}
-	if q.CertNumber < 0 {
-		ps.add("CertNumber", "must be >= 0")
+	if !validCertNumber(q.CertNumber) {
+		ps.add("CertNumber", "must be between 0 and 9999")
 	}
 	if q.OtherInfo != "" {
-		if utf8.RuneCountInString(q.OtherInfo) > 65 {
-			ps.add("OtherInfo", "must be at most 65 characters")
-		}
-		if strings.ContainsRune(q.OtherInfo, '*') {
+		if !validText(q.OtherInfo, 1, 65) {
+			ps.add("OtherInfo", "must be 1..65 printable characters")
+		} else if strings.ContainsRune(q.OtherInfo, '*') {
 			ps.add("OtherInfo", "must not contain '*'")
 		}
 	}
@@ -243,7 +270,10 @@ func (q QRCode) Encode() (string, error) {
 	return strings.Join(parts, "*"), nil
 }
 
-// ParseQRCode parses an AT Portaria n.º 195/2020 fiscal QR string and validates the result.
+// ParseQRCode parses an AT Portaria n.º 195/2020 fiscal QR string and enforces AT Technical
+// Specification v1.1 wire compliance (canonical field order, YYYYMMDD date, two-decimal monetary
+// amounts, unsigned 0..9999 certificate number, and all field checks). Error messages never echo
+// raw caller tokens or keys.
 func ParseQRCode(payload string) (QRCode, error) {
 	if strings.TrimSpace(payload) == "" {
 		return QRCode{}, Problems{{Field: "QRCode", Message: "empty QR code payload"}}
@@ -257,10 +287,10 @@ func ParseQRCode(payload string) (QRCode, error) {
 	for _, token := range strings.Split(payload, "*") {
 		k, v, ok := strings.Cut(token, ":")
 		if !ok || k == "" {
-			return QRCode{}, Problems{{Field: "QRCode", Message: fmt.Sprintf("malformed field %q (expected Key:Value)", token)}}
+			return QRCode{}, Problems{{Field: "QRCode", Message: "malformed QR field (expected Key:Value)"}}
 		}
 		if seenKeys[k] {
-			return QRCode{}, Problems{{Field: k, Message: "duplicate QR field"}}
+			return QRCode{}, Problems{{Field: "QRCode", Message: "duplicate QR field"}}
 		}
 		seenKeys[k] = true
 
@@ -294,9 +324,12 @@ func ParseQRCode(payload string) (QRCode, error) {
 		case "Q":
 			q.Hash = v
 		case "R":
+			if !reQRCertNumber.MatchString(v) {
+				return QRCode{}, Problems{{Field: "CertNumber", Message: "must be an integer between 0 and 9999 without sign or leading zeros"}}
+			}
 			n, err := strconv.Atoi(v)
 			if err != nil {
-				return QRCode{}, Problems{{Field: "CertNumber", Message: "must be a non-negative integer"}}
+				return QRCode{}, Problems{{Field: "CertNumber", Message: "must be an integer between 0 and 9999"}}
 			}
 			q.CertNumber = n
 			hasCert = true
@@ -325,7 +358,7 @@ func ParseQRCode(payload string) (QRCode, error) {
 					spaces[idx].NormalTax = v
 				}
 			} else {
-				return QRCode{}, Problems{{Field: k, Message: "unknown QR code field"}}
+				return QRCode{}, Problems{{Field: "QRCode", Message: "unknown QR code field"}}
 			}
 		}
 	}
@@ -353,8 +386,13 @@ func ParseQRCode(payload string) (QRCode, error) {
 		ps.add("CertNumber", "field R is required")
 		return QRCode{}, ps
 	}
-	if err := q.Check(); err != nil {
+	canon, err := q.Encode()
+	if err != nil {
 		return QRCode{}, err
+	}
+	// Enforces canonical AT QR v1.1 field ordering, YYYYMMDD date, and exact 2-decimal monetary amounts.
+	if canon != payload {
+		return QRCode{}, Problems{{Field: "QRCode", Message: "QR payload does not match canonical AT field order or formatting (YYYYMMDD date, 2-decimal amounts)"}}
 	}
 	return q, nil
 }

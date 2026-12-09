@@ -3,6 +3,7 @@ package efatura
 import (
 	"context"
 	"encoding/xml"
+	"fmt"
 	"strings"
 )
 
@@ -109,8 +110,8 @@ func (req FinalizeSeriesRequest) Check() error {
 	if !validSeqString(req.LastDocSeq) {
 		ps.add("LastDocSeq", "must be a positive integer of 1..25 digits")
 	}
-	if len([]rune(req.Justification)) > 4000 {
-		ps.add("Justification", "must be at most 4000 characters")
+	if req.Justification != "" && !validText(req.Justification, 1, 4000) {
+		ps.add("Justification", "must be 1..4000 printable characters")
 	}
 	return ps.err()
 }
@@ -338,20 +339,79 @@ type QuerySeriesResponse struct {
 	Result OperationResult `xml:"infoResultOper" json:"result"`
 }
 
+type xmlOperationResult struct {
+	Code    *string `xml:"codResultOper"`
+	Message string  `xml:"msgResultOper"`
+}
+
+type xmlSeriesResponseBody struct {
+	Series *SeriesInfo         `xml:"infoSerie"`
+	Result *xmlOperationResult `xml:"infoResultOper"`
+}
+
+type xmlQuerySeriesResponseBody struct {
+	Series []SeriesInfo        `xml:"infoSerie"`
+	Result *xmlOperationResult `xml:"infoResultOper"`
+}
+
 type xmlRegisterSeriesResponse struct {
-	Resp SeriesResponse `xml:"registarSerieResp"`
+	Resp *xmlSeriesResponseBody `xml:"registarSerieResp"`
 }
 
 type xmlFinalizeSeriesResponse struct {
-	Resp SeriesResponse `xml:"finalizarSerieResp"`
+	Resp *xmlSeriesResponseBody `xml:"finalizarSerieResp"`
 }
 
 type xmlCancelSeriesResponse struct {
-	Resp SeriesResponse `xml:"anularSerieResp"`
+	Resp *xmlSeriesResponseBody `xml:"anularSerieResp"`
 }
 
 type xmlQuerySeriesResponse struct {
-	Resp QuerySeriesResponse `xml:"consultarSeriesResp"`
+	Resp *xmlQuerySeriesResponseBody `xml:"consultarSeriesResp"`
+}
+
+func decodeSeriesResponse(body *xmlSeriesResponseBody, elem string) (SeriesResponse, error) {
+	if body == nil || body.Result == nil {
+		return SeriesResponse{}, fmt.Errorf("efatura: AT SeriesWS %s missing infoResultOper", elem)
+	}
+	code, err := parseRequiredXMLInt(body.Result.Code, "codResultOper")
+	if err != nil {
+		return SeriesResponse{}, err
+	}
+	if body.Series != nil {
+		body.Series.ValidationCode = strings.TrimSpace(body.Series.ValidationCode)
+	}
+	return SeriesResponse{
+		Series: body.Series,
+		Result: OperationResult{Code: code, Message: body.Result.Message},
+	}, nil
+}
+
+// SendSeriesXML sends a pre-marshaled SeriesWS SOAP Body XML (registarSerie, finalizarSerie,
+// or anularSerie) directly to AT without re-marshaling.
+func (c *Client) SendSeriesXML(ctx context.Context, opName string, body []byte) (SeriesResponse, error) {
+	switch opName {
+	case "registarSerie":
+		var out xmlRegisterSeriesResponse
+		if err := c.call(ctx, c.seriesURL, "", "registarSerieResponse", body, &out); err != nil {
+			return SeriesResponse{}, err
+		}
+		return decodeSeriesResponse(out.Resp, "registarSerieResp")
+	case "finalizarSerie":
+		var out xmlFinalizeSeriesResponse
+		if err := c.call(ctx, c.seriesURL, "", "finalizarSerieResponse", body, &out); err != nil {
+			return SeriesResponse{}, err
+		}
+		return decodeSeriesResponse(out.Resp, "finalizarSerieResp")
+	case "anularSerie":
+		var out xmlCancelSeriesResponse
+		if err := c.call(ctx, c.seriesURL, "", "anularSerieResponse", body, &out); err != nil {
+			return SeriesResponse{}, err
+		}
+		return decodeSeriesResponse(out.Resp, "anularSerieResp")
+	default:
+		return SeriesResponse{}, fmt.Errorf("efatura: unknown SeriesWS operation %q", opName)
+	}
 }
 
 // RegisterSeries registers a new document series with AT SeriesWS and returns its validation code.
@@ -360,11 +420,7 @@ func (c *Client) RegisterSeries(ctx context.Context, req RegisterSeriesRequest) 
 	if err != nil {
 		return SeriesResponse{}, err
 	}
-	var out xmlRegisterSeriesResponse
-	if err := c.call(ctx, c.seriesURL, "", body, &out); err != nil {
-		return SeriesResponse{}, err
-	}
-	return out.Resp, nil
+	return c.SendSeriesXML(ctx, "registarSerie", body)
 }
 
 // FinalizeSeries marks a communicated series as finalized in AT SeriesWS.
@@ -373,11 +429,7 @@ func (c *Client) FinalizeSeries(ctx context.Context, req FinalizeSeriesRequest) 
 	if err != nil {
 		return SeriesResponse{}, err
 	}
-	var out xmlFinalizeSeriesResponse
-	if err := c.call(ctx, c.seriesURL, "", body, &out); err != nil {
-		return SeriesResponse{}, err
-	}
-	return out.Resp, nil
+	return c.SendSeriesXML(ctx, "finalizarSerie", body)
 }
 
 // CancelSeries cancels a previously communicated series in AT SeriesWS.
@@ -386,11 +438,7 @@ func (c *Client) CancelSeries(ctx context.Context, req CancelSeriesRequest) (Ser
 	if err != nil {
 		return SeriesResponse{}, err
 	}
-	var out xmlCancelSeriesResponse
-	if err := c.call(ctx, c.seriesURL, "", body, &out); err != nil {
-		return SeriesResponse{}, err
-	}
-	return out.Resp, nil
+	return c.SendSeriesXML(ctx, "anularSerie", body)
 }
 
 // QuerySeries queries communicated series from AT SeriesWS.
@@ -400,15 +448,26 @@ func (c *Client) QuerySeries(ctx context.Context, req QuerySeriesRequest) (Query
 		return QuerySeriesResponse{}, err
 	}
 	var out xmlQuerySeriesResponse
-	if err := c.call(ctx, c.seriesURL, "", body, &out); err != nil {
+	if err := c.call(ctx, c.seriesURL, "", "consultarSeriesResponse", body, &out); err != nil {
 		return QuerySeriesResponse{}, err
 	}
-	if out.Resp.Series == nil {
-		out.Resp.Series = []SeriesInfo{}
+	if out.Resp == nil || out.Resp.Result == nil {
+		return QuerySeriesResponse{}, fmt.Errorf("efatura: AT SeriesWS consultarSeriesResp missing infoResultOper")
+	}
+	code, err := parseRequiredXMLInt(out.Resp.Result.Code, "codResultOper")
+	if err != nil {
+		return QuerySeriesResponse{}, err
+	}
+	series := out.Resp.Series
+	if series == nil {
+		series = []SeriesInfo{}
 	}
 	// Normalize trimmed strings if AT pads responses.
-	for i := range out.Resp.Series {
-		out.Resp.Series[i].ValidationCode = strings.TrimSpace(out.Resp.Series[i].ValidationCode)
+	for i := range series {
+		series[i].ValidationCode = strings.TrimSpace(series[i].ValidationCode)
 	}
-	return out.Resp, nil
+	return QuerySeriesResponse{
+		Series: series,
+		Result: OperationResult{Code: code, Message: out.Resp.Result.Message},
+	}, nil
 }

@@ -360,3 +360,74 @@ func TestOfflineModeAndFatcoreConfirm(t *testing.T) {
 		t.Fatalf("unexpected transport confirmation: %+v", tSent)
 	}
 }
+
+func TestAdversarialEfaturadHardening(t *testing.T) {
+	onSrv, _ := setupTestService(t)
+
+	// 1. Lowercase "bearer" scheme accepted.
+	req, _ := http.NewRequest(http.MethodGet, onSrv.URL+"/v1/lists", nil)
+	req.Header.Set("Authorization", "bearer "+testReader)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("lowercase bearer = %d, want 200", resp.StatusCode)
+	}
+
+	// 2. 422 validation errors must never echo caller values OR unexpected property keys.
+	resp, raw := doJSON(t, http.MethodPost, onSrv.URL+"/v1/tools/nif/validate", testReader, map[string]any{
+		"nif":             "599999993",
+		"SECRET501442600": "value",
+	})
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("unexpected property = %d, want 422: %s", resp.StatusCode, raw)
+	}
+	if strings.Contains(string(raw), "SECRET501442600") {
+		t.Fatalf("422 echoed unexpected property key: %s", raw)
+	}
+
+	// 3. /mcp enforces 1 MiB body limit (2 MiB payload gets 413).
+	big := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"efatura_validate_nif","arguments":{"nif":"` + strings.Repeat("1", 2<<20) + `"}}}`
+	mcpReq, _ := http.NewRequest(http.MethodPost, onSrv.URL+"/mcp", strings.NewReader(big))
+	mcpReq.Header.Set("Authorization", "Bearer "+testReader)
+	mcpReq.Header.Set("Content-Type", "application/json")
+	mcpResp, err := http.DefaultClient.Do(mcpReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcpResp.Body.Close()
+	if mcpResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("2 MiB /mcp = %d, want 413", mcpResp.StatusCode)
+	}
+
+	// 4. Approver can cancel single or all pending submissions (eliminating reader queue flood lockout).
+	regReq := efatura.RegisterSeriesRequest{
+		Series: "C2026", SeriesType: "N", DocClass: "SI", DocType: "FT",
+		InitialSeq: "1", ExpectedStartDate: "2026-01-01", SoftwareCertNumber: 0, ProcessingMethod: "PI",
+	}
+	resp, raw = doJSON(t, http.MethodPost, onSrv.URL+"/v1/submissions/series/register", testReader, regReq)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("prepare = %d: %s", resp.StatusCode, raw)
+	}
+	var sub1 Submission
+	_ = json.Unmarshal(raw, &sub1)
+
+	// Reader cannot delete submissions (401).
+	resp, _ = doJSON(t, http.MethodDelete, onSrv.URL+"/v1/submissions/"+sub1.ID, testReader, nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("reader DELETE submission = %d, want 401", resp.StatusCode)
+	}
+	// Approver deletes single submission (200).
+	resp, _ = doJSON(t, http.MethodDelete, onSrv.URL+"/v1/submissions/"+sub1.ID, testApprover, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approver DELETE submission = %d, want 200", resp.StatusCode)
+	}
+	// Approver clears all pending submissions (200).
+	_, _ = doJSON(t, http.MethodPost, onSrv.URL+"/v1/submissions/series/register", testReader, regReq)
+	resp, raw = doJSON(t, http.MethodDelete, onSrv.URL+"/v1/submissions", testApprover, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"deleted":1`) {
+		t.Fatalf("approver DELETE /v1/submissions = %d: %s", resp.StatusCode, raw)
+	}
+}

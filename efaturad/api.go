@@ -35,13 +35,13 @@ To send any write to AT (registering, finalizing or canceling a series, or regis
 
 Taxpayer NIFs and invoice records are sensitive fiscal data: show the user only what the task requires.`
 
-// maxBody bounds request bodies over HTTP and MCP to 1 MiB.
+// maxBody bounds request bodies over HTTP and /mcp to 1 MiB.
 const maxBody = 1 << 20
 
 // approve marks HTTP operations that require the approver's token.
 const approveMeta = "approve"
 
-// Never echo caller input in validation errors (may contain NIFs or fiscal details).
+// Never echo caller input (values or unexpected property names) in validation errors.
 func init() {
 	huma.DefaultArrayNullable = false
 	newError := huma.NewError
@@ -50,6 +50,13 @@ func init() {
 			var d *huma.ErrorDetail
 			if errors.As(e, &d) {
 				d.Value = nil
+				if d.Message == "unexpected property" {
+					if idx := strings.LastIndexByte(d.Location, '.'); idx > 0 {
+						d.Location = d.Location[:idx]
+					} else {
+						d.Location = "body"
+					}
+				}
 			}
 		}
 		return newError(status, msg, errs...)
@@ -96,9 +103,20 @@ func newService(client *efatura.Client, env efatura.Environment, reader, approve
 	s.registerSubmissions()
 
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.mcp }, nil)
-	mux.Handle("/mcp", s.requireReader(mcpHandler))
+	mux.Handle("/mcp", s.requireReader(limitBody(maxBody, mcpHandler)))
 
 	return s, s.logging(mux)
+}
+
+func limitBody(limit int64, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength > limit {
+			http.Error(w, "request body exceeds maximum allowed size", http.StatusRequestEntityTooLarge)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *service) authMiddleware(ctx huma.Context, next func(huma.Context)) {
@@ -160,11 +178,11 @@ func (r *statusRecorder) Flush() {
 }
 
 func bearerToken(hdr string) string {
-	tok, ok := strings.CutPrefix(hdr, "Bearer ")
-	if !ok {
+	const prefix = "bearer "
+	if len(hdr) < len(prefix) || !strings.EqualFold(hdr[:len(prefix)], prefix) {
 		return ""
 	}
-	return strings.TrimSpace(tok)
+	return strings.TrimSpace(hdr[len(prefix):])
 }
 
 func tokenMatch(got, want string) bool {
@@ -196,11 +214,13 @@ func add[I, O any](s *service, op huma.Operation, tool bool, readOnly, openWorld
 	result, _ := reflect.TypeFor[O]().FieldByName("Body")
 
 	destructive := false
+	inSchema := inlineSchema(reg, t, inHint)
+	stripReadOnlyProps(inSchema)
 	s.mcp.AddTool(&mcp.Tool{
 		Name:         "efatura_" + strings.ReplaceAll(op.OperationID, "-", "_"),
 		Title:        op.Summary,
 		Description:  op.Description,
-		InputSchema:  inlineSchema(reg, t, inHint),
+		InputSchema:  inSchema,
 		OutputSchema: inlineSchema(reg, result.Type, outHint),
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    readOnly,
@@ -215,6 +235,9 @@ func add[I, O any](s *service, op huma.Operation, tool bool, readOnly, openWorld
 			target = reflect.ValueOf(in).Elem().FieldByName("Body").Addr().Interface()
 		}
 		args := req.Params.Arguments
+		if len(args) > maxBody {
+			return toolError(huma.Error413RequestEntityTooLarge("request body exceeds maximum allowed size")), nil
+		}
 		if len(args) == 0 || string(args) == "null" {
 			args = json.RawMessage("{}")
 		}
@@ -322,4 +345,12 @@ func inlineSchema(reg huma.Registry, t reflect.Type, hint string) map[string]any
 	}
 	walk(m)
 	return m
+}
+
+func stripReadOnlyProps(schema map[string]any) {
+	props, ok := schema["properties"].(map[string]any)
+	if !ok {
+		return
+	}
+	delete(props, "$schema")
 }

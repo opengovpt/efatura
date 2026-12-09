@@ -29,28 +29,36 @@ func TestTheSchemas(t *testing.T) {
 		t.Fatalf("xmllint not found in PATH: %v", err)
 	}
 
-	seriesWSDL := findWSDL(t, dir, "Comunicacao_Series")
-	fatcoreWSDL := findWSDL(t, dir, "Fatcorews")
-	transportWSDL := findWSDL(t, dir, "DocumentosTransporte")
+	seriesWSDLs := findAllWSDLs(t, dir, "Comunicacao_Series")
+	fatcoreWSDLs := findAllWSDLs(t, dir, "Fatcorews")
+	transportWSDLs := findAllWSDLs(t, dir, "DocumentosTransporte")
 
 	tmp := t.TempDir()
-	seriesXSD := filepath.Join(tmp, "series.xsd")
-	fatcoreXSD := filepath.Join(tmp, "fatcorews.xsd")
-	transportXSD := filepath.Join(tmp, "transport.xsd")
-	extractSchema(t, seriesWSDL, seriesXSD)
-	extractSchema(t, fatcoreWSDL, fatcoreXSD)
-	extractSchema(t, transportWSDL, transportXSD)
-
-	validate := func(t *testing.T, xsdPath string, xmlBytes []byte, wantValid bool) {
-		t.Helper()
-		cmd := exec.Command(xmllint, "--noout", "--nonet", "--schema", xsdPath, "-")
-		cmd.Stdin = bytes.NewReader(xmlBytes)
-		out, err := cmd.CombinedOutput()
-		if wantValid && err != nil {
-			t.Fatalf("xmllint rejected valid XML:\n%s\noutput:\n%s", xmlBytes, out)
+	extractAll := func(prefix string, paths []string) []string {
+		out := make([]string, len(paths))
+		for i, p := range paths {
+			xsd := filepath.Join(tmp, prefix+"_"+filepath.Base(p)+".xsd")
+			extractSchema(t, p, xsd)
+			out[i] = xsd
 		}
-		if !wantValid && err == nil {
-			t.Fatalf("xmllint unexpectedly accepted invalid XML:\n%s", xmlBytes)
+		return out
+	}
+	seriesXSDs := extractAll("series", seriesWSDLs)
+	fatcoreXSDs := extractAll("fatcorews", fatcoreWSDLs)
+	transportXSDs := extractAll("transport", transportWSDLs)
+
+	validate := func(t *testing.T, xsdPaths []string, xmlBytes []byte, wantValid bool) {
+		t.Helper()
+		for _, xsdPath := range xsdPaths {
+			cmd := exec.Command(xmllint, "--noout", "--nonet", "--schema", xsdPath, "-")
+			cmd.Stdin = bytes.NewReader(xmlBytes)
+			out, err := cmd.CombinedOutput()
+			if wantValid && err != nil {
+				t.Fatalf("xmllint (%s) rejected valid XML:\n%s\noutput:\n%s", filepath.Base(xsdPath), xmlBytes, out)
+			}
+			if !wantValid && err == nil {
+				t.Fatalf("xmllint (%s) unexpectedly accepted invalid XML:\n%s", filepath.Base(xsdPath), xmlBytes)
+			}
 		}
 	}
 
@@ -69,13 +77,13 @@ func TestTheSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		validate(t, seriesXSD, b, true)
+		validate(t, seriesXSDs, b, true)
 
 		// Negative control: putting children in the targetNamespace (xmlns="http://at.gov.pt/")
 		// must fail because Comunicacao_Series.wsdl uses elementFormDefault="unqualified".
 		bad := bytes.ReplaceAll(b, []byte("<ns0:registarSerie xmlns:ns0="), []byte("<registarSerie xmlns="))
 		bad = bytes.ReplaceAll(bad, []byte("</ns0:registarSerie>"), []byte("</registarSerie>"))
-		validate(t, seriesXSD, bad, false)
+		validate(t, seriesXSDs, bad, false)
 	})
 
 	t.Run("SeriesWS/FinalizeSeries", func(t *testing.T) {
@@ -90,7 +98,7 @@ func TestTheSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		validate(t, seriesXSD, b, true)
+		validate(t, seriesXSDs, b, true)
 	})
 
 	t.Run("SeriesWS/CancelSeries", func(t *testing.T) {
@@ -105,7 +113,7 @@ func TestTheSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		validate(t, seriesXSD, b, true)
+		validate(t, seriesXSDs, b, true)
 	})
 
 	t.Run("SeriesWS/QuerySeries", func(t *testing.T) {
@@ -123,14 +131,14 @@ func TestTheSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		validate(t, seriesXSD, b, true)
+		validate(t, seriesXSDs, b, true)
 
 		// Empty query (all filters optional) must also validate.
 		bEmpty, err := (efatura.QuerySeriesRequest{}).MarshalXMLBody()
 		if err != nil {
 			t.Fatal(err)
 		}
-		validate(t, seriesXSD, bEmpty, true)
+		validate(t, seriesXSDs, bEmpty, true)
 	})
 
 	// ---- fatcorews (all 9 operations) ----
@@ -202,11 +210,11 @@ func TestTheSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		validate(t, fatcoreXSD, b, true)
+		validate(t, fatcoreXSDs, b, true)
 
 		// Negative control: wrong eFaturaMDVersion must fail XSD.
 		bad := bytes.Replace(b, []byte("<eFaturaMDVersion>0.0.1</eFaturaMDVersion>"), []byte("<eFaturaMDVersion>9.9.9</eFaturaMDVersion>"), 1)
-		validate(t, fatcoreXSD, bad, false)
+		validate(t, fatcoreXSDs, bad, false)
 	})
 
 	t.Run("fatcorews/ChangeInvoiceStatus", func(t *testing.T) {
@@ -218,7 +226,7 @@ func TestTheSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		validate(t, fatcoreXSD, b, true)
+		validate(t, fatcoreXSDs, b, true)
 	})
 
 	t.Run("fatcorews/DeleteInvoice/DocumentsList", func(t *testing.T) {
@@ -230,7 +238,7 @@ func TestTheSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		validate(t, fatcoreXSD, b, true)
+		validate(t, fatcoreXSDs, b, true)
 	})
 
 	t.Run("fatcorews/DeleteInvoice/DateRange", func(t *testing.T) {
@@ -242,7 +250,7 @@ func TestTheSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		validate(t, fatcoreXSD, b, true)
+		validate(t, fatcoreXSDs, b, true)
 	})
 
 	workHeader := efatura.WorkHeader{
@@ -288,7 +296,7 @@ func TestTheSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		validate(t, fatcoreXSD, b, true)
+		validate(t, fatcoreXSDs, b, true)
 	})
 
 	t.Run("fatcorews/ChangeWorkStatus", func(t *testing.T) {
@@ -300,7 +308,7 @@ func TestTheSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		validate(t, fatcoreXSD, b, true)
+		validate(t, fatcoreXSDs, b, true)
 	})
 
 	t.Run("fatcorews/DeleteWork", func(t *testing.T) {
@@ -312,7 +320,7 @@ func TestTheSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		validate(t, fatcoreXSD, b, true)
+		validate(t, fatcoreXSDs, b, true)
 	})
 
 	payHeader := efatura.PaymentHeader{
@@ -360,7 +368,7 @@ func TestTheSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		validate(t, fatcoreXSD, b, true)
+		validate(t, fatcoreXSDs, b, true)
 	})
 
 	t.Run("fatcorews/ChangePaymentStatus", func(t *testing.T) {
@@ -372,7 +380,7 @@ func TestTheSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		validate(t, fatcoreXSD, b, true)
+		validate(t, fatcoreXSDs, b, true)
 	})
 
 	t.Run("fatcorews/DeletePayment", func(t *testing.T) {
@@ -384,7 +392,7 @@ func TestTheSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		validate(t, fatcoreXSD, b, true)
+		validate(t, fatcoreXSDs, b, true)
 	})
 
 	// ---- DocumentosTransporte (1 operation) ----
@@ -430,32 +438,35 @@ func TestTheSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		validate(t, transportXSD, b, true)
+		validate(t, transportXSDs, b, true)
 
 		// Negative control 1: qualifying child elements must fail (elementFormDefault is unqualified).
 		badQual := bytes.ReplaceAll(b, []byte("<ns0:envioDocumentoTransporteRequestElem xmlns:ns0="), []byte("<envioDocumentoTransporteRequestElem xmlns="))
 		badQual = bytes.ReplaceAll(badQual, []byte("</ns0:envioDocumentoTransporteRequestElem>"), []byte("</envioDocumentoTransporteRequestElem>"))
-		validate(t, transportXSD, badQual, false)
+		validate(t, transportXSDs, badQual, false)
 
 		// Negative control 2: uppercase AddressDetail must fail (WSDL spells Addressdetail).
 		badSpell := bytes.Replace(b, []byte("Addressdetail"), []byte("AddressDetail"), 2)
-		validate(t, transportXSD, badSpell, false)
+		validate(t, transportXSDs, badSpell, false)
 	})
 }
 
-func findWSDL(t *testing.T, dir, prefix string) string {
+func findAllWSDLs(t *testing.T, dir, prefix string) []string {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatalf("read EFATURA_WSDL dir %s: %v", dir, err)
 	}
+	var out []string
 	for _, e := range entries {
 		if !e.IsDir() && strings.HasPrefix(e.Name(), prefix) && strings.HasSuffix(e.Name(), ".wsdl") {
-			return filepath.Join(dir, e.Name())
+			out = append(out, filepath.Join(dir, e.Name()))
 		}
 	}
-	t.Fatalf("no %s*.wsdl found in %s", prefix, dir)
-	return ""
+	if len(out) == 0 {
+		t.Fatalf("no %s*.wsdl found in %s", prefix, dir)
+	}
+	return out
 }
 
 // extractSchema slices the verbatim <schema> / <xsd:schema> element out of a WSDL and

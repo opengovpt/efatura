@@ -12,9 +12,28 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
+
+// parseRequiredXMLInt strictly parses an integer decoded into a *string field, rejecting
+// missing elements, empty elements (<Tag/>), whitespace-only elements, and non-integers.
+// (Go's encoding/xml silently decodes <Tag/> into *int as 0 without error.)
+func parseRequiredXMLInt(raw *string, elem string) (int, error) {
+	if raw == nil {
+		return 0, fmt.Errorf("efatura: AT SOAP response missing <%s>", elem)
+	}
+	s := strings.TrimSpace(*raw)
+	if s == "" {
+		return 0, fmt.Errorf("efatura: AT SOAP response has empty <%s>", elem)
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, fmt.Errorf("efatura: AT SOAP response has invalid <%s>: %w", elem, err)
+	}
+	return n, nil
+}
 
 // maxResponseBytes caps SOAP responses read from AT to 4 MiB.
 const maxResponseBytes = 4 << 20
@@ -97,20 +116,39 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.Password == "" {
 		return nil, errors.New("efatura: Password is required")
 	}
-	if cfg.ATPublicKey == nil {
+	if cfg.ATPublicKey == nil || cfg.ATPublicKey.N == nil {
 		return nil, errors.New("efatura: ATPublicKey is required")
 	}
+	if cfg.ATPublicKey.N.BitLen() < minATRSABits {
+		return nil, fmt.Errorf("efatura: ATPublicKey must be at least %d bits", minATRSABits)
+	}
 
-	hc := cfg.HTTPClient
-	if hc == nil {
+	refuseRedirects := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	var hc *http.Client
+	if cfg.HTTPClient == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		if cfg.TLSConfig != nil {
-			tr.TLSClientConfig = cfg.TLSConfig.Clone()
+			tc := cfg.TLSConfig.Clone()
+			if tc.MinVersion < tls.VersionTLS12 {
+				tc.MinVersion = tls.VersionTLS12
+			}
+			tr.TLSClientConfig = tc
+		} else {
+			tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 		}
 		hc = &http.Client{
-			Transport: tr,
-			Timeout:   30 * time.Second,
+			Transport:     tr,
+			Timeout:       30 * time.Second,
+			CheckRedirect: refuseRedirects,
 		}
+	} else {
+		cp := *cfg.HTTPClient
+		if cp.CheckRedirect == nil {
+			cp.CheckRedirect = refuseRedirects
+		}
+		hc = &cp
 	}
 	clk := cfg.Clock
 	if clk == nil {
@@ -216,7 +254,18 @@ func BuildSOAPEnvelope(bodyXML []byte, tok UsernameToken) ([]byte, error) {
 	return append([]byte(xml.Header), b...), nil
 }
 
-func (c *Client) call(ctx context.Context, endpoint, soapAction string, bodyXML []byte, dst any) error {
+type xmlSOAPFaultDetail struct {
+	Raw string `xml:",innerxml"`
+}
+
+type xmlSOAPFault struct {
+	Code   string              `xml:"faultcode"`
+	String string              `xml:"faultstring"`
+	Actor  string              `xml:"faultactor"`
+	Detail *xmlSOAPFaultDetail `xml:"detail"`
+}
+
+func (c *Client) call(ctx context.Context, endpoint, soapAction, wantRespElem string, bodyXML []byte, dst any) error {
 	tok, err := BuildUsernameToken(c.username, c.password, c.atPubKey, c.clock())
 	if err != nil {
 		return err
@@ -238,6 +287,10 @@ func (c *Client) call(ctx context.Context, endpoint, soapAction string, bodyXML 
 		return fmt.Errorf("efatura: SOAP request failed: %w", err)
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("efatura: refused HTTP %d redirect from AT endpoint", resp.StatusCode)
+	}
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
@@ -271,15 +324,26 @@ func (c *Client) call(ctx context.Context, endpoint, soapAction string, bodyXML 
 			continue
 		}
 		if se.Name.Local == "Fault" {
-			var fault SOAPFault
-			if err := dec.DecodeElement(&fault, &se); err != nil {
+			var wire xmlSOAPFault
+			if err := dec.DecodeElement(&wire, &se); err != nil {
 				return fmt.Errorf("efatura: decode SOAP Fault (HTTP %d): %w", resp.StatusCode, err)
 			}
-			fault.StatusCode = resp.StatusCode
+			fault := SOAPFault{
+				StatusCode: resp.StatusCode,
+				Code:       wire.Code,
+				String:     wire.String,
+				Actor:      wire.Actor,
+			}
+			if wire.Detail != nil {
+				fault.Detail = strings.TrimSpace(wire.Detail.Raw)
+			}
 			return &fault
 		}
 		if resp.StatusCode != http.StatusOK {
 			return fmt.Errorf("efatura: unexpected HTTP %d with SOAP element %s", resp.StatusCode, se.Name.Local)
+		}
+		if wantRespElem != "" && se.Name.Local != wantRespElem {
+			return fmt.Errorf("efatura: unexpected SOAP response element %q (expected %q)", se.Name.Local, wantRespElem)
 		}
 		if err := dec.DecodeElement(dst, &se); err != nil {
 			return fmt.Errorf("efatura: decode SOAP response %s: %w", se.Name.Local, err)

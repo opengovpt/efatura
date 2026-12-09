@@ -28,6 +28,7 @@ type Server struct {
 	Password  string
 	PrivKey   *rsa.PrivateKey
 	CertPEM   []byte
+	Now       func() time.Time // optional clock override for WS-Security Created freshness check
 	mu        sync.Mutex
 	series    []efatura.SeriesInfo
 	seqCode   int
@@ -90,15 +91,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeFault(w, "S:Client", "malformed SOAP envelope")
 		return
 	}
-	tok := efatura.UsernameToken{
-		Username: env.Header.Security.Token.Username,
-		Password: env.Header.Security.Token.Password,
-		Nonce:    env.Header.Security.Token.Nonce,
-		Created:  env.Header.Security.Token.Created,
-	}
-	user, pass, _, err := efatura.DecryptUsernameToken(tok, s.PrivKey)
+	tok := efatura.UsernameToken(env.Header.Security.Token)
+	user, pass, created, err := efatura.DecryptUsernameToken(tok, s.PrivKey)
 	if err != nil || user != s.User || pass != s.Password {
 		writeFault(w, "S:Client", "WS-Security authentication failed")
+		return
+	}
+	createdAt, err := time.Parse("2006-01-02T15:04:05.000Z", created)
+	if err != nil {
+		writeFault(w, "S:Client", "WS-Security invalid Created timestamp")
+		return
+	}
+	nowFn := s.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	skew := nowFn().UTC().Sub(createdAt)
+	if skew < -15*time.Minute || skew > 15*time.Minute {
+		writeFault(w, "S:Client", "WS-Security Created timestamp outside allowed clock skew")
 		return
 	}
 

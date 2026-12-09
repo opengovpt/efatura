@@ -1,4 +1,5 @@
 efaturad/efaturad
+go.work.sum
 *.cer
 *.pem
 *.p12

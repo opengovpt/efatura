@@ -3,8 +3,8 @@ package efatura
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
-	"unicode/utf8"
 )
 
 // fatcorews (Fatcorews.wsdl, namespace http://factemi.at.min_financas.pt/documents).
@@ -22,8 +22,14 @@ type FatcoreResponse struct {
 // OK reports whether AT returned CodigoResposta == 0.
 func (r FatcoreResponse) OK() bool { return r.Code == 0 }
 
+type xmlFatcoreResponse struct {
+	Code          *string `xml:"CodigoResposta"`
+	Message       string  `xml:"Mensagem"`
+	OperationDate string  `xml:"DataOperacao"`
+}
+
 type xmlFatcoreResponseEnvelope struct {
-	Response FatcoreResponse `xml:"Response"`
+	Response *xmlFatcoreResponse `xml:"Response"`
 }
 
 // Channel identifies the optional CanalRegisto registration channel.
@@ -36,8 +42,11 @@ func (ch *Channel) check(ps *Problems, prefix string) {
 	if ch == nil {
 		return
 	}
-	if ch.System == "" {
-		ps.add(prefix+".System", "is required when Channel is set")
+	if !validText(ch.System, 1, 100) {
+		ps.add(prefix+".System", "must be 1..100 printable characters when Channel is set")
+	}
+	if ch.Version != "" && !validText(ch.Version, 1, 50) {
+		ps.add(prefix+".Version", "must be 1..50 printable characters")
 	}
 }
 
@@ -48,8 +57,8 @@ type OrderReference struct {
 }
 
 func (o OrderReference) check(ps *Problems, prefix string) {
-	if o.OriginatingON != "" && len([]rune(o.OriginatingON)) > 60 {
-		ps.add(prefix+".OriginatingON", "must be 1..60 characters")
+	if o.OriginatingON != "" && !validText(o.OriginatingON, 1, 60) {
+		ps.add(prefix+".OriginatingON", "must be 1..60 printable characters")
 	}
 	if o.OrderDate != "" && !ValidDate(o.OrderDate) {
 		ps.add(prefix+".OrderDate", "must be a valid YYYY-MM-DD date")
@@ -63,8 +72,8 @@ type SourceDocumentID struct {
 }
 
 func (s SourceDocumentID) check(ps *Problems, prefix string) {
-	if s.OriginatingON == "" || len([]rune(s.OriginatingON)) > 60 {
-		ps.add(prefix+".OriginatingON", "must be 1..60 characters")
+	if !validText(s.OriginatingON, 1, 60) {
+		ps.add(prefix+".OriginatingON", "must be 1..60 printable characters")
 	}
 	if !ValidDate(s.InvoiceDate) {
 		ps.add(prefix+".InvoiceDate", "must be a valid YYYY-MM-DD date")
@@ -168,8 +177,8 @@ func checkCommonHeader(ps *Problems, version, auditVersion, nif, taxEntity strin
 	if !ValidNIF(nif) {
 		ps.add("TaxRegistrationNumber", "must be a valid 9-digit Portuguese NIF")
 	}
-	if taxEntity == "" || utf8.RuneCountInString(taxEntity) > 20 {
-		ps.add("TaxEntity", "must be 1..20 characters (e.g. Global)")
+	if !validText(taxEntity, 1, 20) {
+		ps.add("TaxEntity", "must be 1..20 printable characters (e.g. Global)")
 	}
 	if certNo < 0 {
 		ps.add("SoftwareCertificateNumber", "must be >= 0")
@@ -186,9 +195,8 @@ func checkVersionAndNIF(ps *Problems, version, nif string) {
 }
 
 func checkDeleteReason(ps *Problems, reason string) {
-	n := utf8.RuneCountInString(reason)
-	if n < 10 || n > 500 {
-		ps.add("Reason", "must be 10..500 characters")
+	if !validText(reason, 10, 500) {
+		ps.add("Reason", "must be 10..500 printable characters")
 	}
 }
 
@@ -213,11 +221,14 @@ type InvoiceHeader struct {
 }
 
 func (h InvoiceHeader) check(ps *Problems, prefix string) {
-	if !ValidDocumentNo(h.InvoiceNo) {
+	docOK := ValidDocumentNo(h.InvoiceNo)
+	if !docOK {
 		ps.add(prefix+".InvoiceNo", "must match '<Type> <Series>/<Number>' (1..60 chars)")
 	}
 	if !ValidATCUD(h.ATCUD) {
 		ps.add(prefix+".ATCUD", "must match '<ValidationCode>-<Seq>' (or '0-<Seq>')")
+	} else if docOK && !atcudMatchesDocNo(h.ATCUD, h.InvoiceNo) {
+		ps.add(prefix+".ATCUD", "sequence number must match the sequence number in InvoiceNo")
 	}
 	if !ValidDate(h.InvoiceDate) {
 		ps.add(prefix+".InvoiceDate", "must be a valid YYYY-MM-DD date")
@@ -228,8 +239,8 @@ func (h InvoiceHeader) check(ps *Problems, prefix string) {
 	if !validBinaryIndicator(h.SelfBillingIndicator) {
 		ps.add(prefix+".SelfBillingIndicator", "must be 0 or 1")
 	}
-	if h.CustomerTaxID == "" || utf8.RuneCountInString(h.CustomerTaxID) > 30 {
-		ps.add(prefix+".CustomerTaxID", "must be 1..30 characters")
+	if !validText(h.CustomerTaxID, 1, 30) {
+		ps.add(prefix+".CustomerTaxID", "must be 1..30 printable characters")
 	} else if h.CustomerTaxIDCountry == "PT" && !ValidNIF(h.CustomerTaxID) {
 		ps.add(prefix+".CustomerTaxID", "must be a valid 9-digit Portuguese NIF when CustomerTaxIDCountry is PT")
 	}
@@ -274,8 +285,8 @@ func (l InvoiceLineSummary) check(ps *Problems, prefix string) {
 		ps.add(prefix+".TaxPointDate", "must be a valid YYYY-MM-DD date")
 	}
 	for i, r := range l.References {
-		if r == "" || utf8.RuneCountInString(r) > 60 {
-			ps.add(fmt.Sprintf("%s.References[%d]", prefix, i), "must be 1..60 characters")
+		if !validText(r, 1, 60) {
+			ps.add(fmt.Sprintf("%s.References[%d]", prefix, i), "must be 1..60 printable characters")
 		}
 	}
 	if _, ok := Find(DebitCreditIndicators, l.DebitCreditIndicator); !ok {
@@ -518,11 +529,14 @@ type WorkHeader struct {
 }
 
 func (h WorkHeader) check(ps *Problems, prefix string) {
-	if !ValidDocumentNo(h.DocumentNumber) {
+	docOK := ValidDocumentNo(h.DocumentNumber)
+	if !docOK {
 		ps.add(prefix+".DocumentNumber", "must match '<Type> <Series>/<Number>' (1..60 chars)")
 	}
 	if !ValidATCUD(h.ATCUD) {
 		ps.add(prefix+".ATCUD", "must match '<ValidationCode>-<Seq>' (or '0-<Seq>')")
+	} else if docOK && !atcudMatchesDocNo(h.ATCUD, h.DocumentNumber) {
+		ps.add(prefix+".ATCUD", "sequence number must match the sequence number in DocumentNumber")
 	}
 	if !ValidDate(h.WorkDate) {
 		ps.add(prefix+".WorkDate", "must be a valid YYYY-MM-DD date")
@@ -530,8 +544,8 @@ func (h WorkHeader) check(ps *Problems, prefix string) {
 	if _, ok := Find(WorkTypes, h.WorkType); !ok {
 		ps.add(prefix+".WorkType", "must be a valid AT WorkType (e.g. OR, PF, FO, NE)")
 	}
-	if h.CustomerTaxID == "" || utf8.RuneCountInString(h.CustomerTaxID) > 30 {
-		ps.add(prefix+".CustomerTaxID", "must be 1..30 characters")
+	if !validText(h.CustomerTaxID, 1, 30) {
+		ps.add(prefix+".CustomerTaxID", "must be 1..30 printable characters")
 	} else if h.CustomerTaxIDCountry == "PT" && !ValidNIF(h.CustomerTaxID) {
 		ps.add(prefix+".CustomerTaxID", "must be a valid 9-digit Portuguese NIF when CustomerTaxIDCountry is PT")
 	}
@@ -575,8 +589,8 @@ func (l WorkLineSummary) check(ps *Problems, prefix string) {
 		ps.add(prefix+".TaxPointDate", "must be a valid YYYY-MM-DD date")
 	}
 	for i, r := range l.References {
-		if r == "" || utf8.RuneCountInString(r) > 60 {
-			ps.add(fmt.Sprintf("%s.References[%d]", prefix, i), "must be 1..60 characters")
+		if !validText(r, 1, 60) {
+			ps.add(fmt.Sprintf("%s.References[%d]", prefix, i), "must be 1..60 printable characters")
 		}
 	}
 	if _, ok := Find(DebitCreditIndicators, l.DebitCreditIndicator); !ok {
@@ -808,11 +822,14 @@ type PaymentHeader struct {
 }
 
 func (h PaymentHeader) check(ps *Problems, prefix string) {
-	if !ValidDocumentNo(h.PaymentRefNo) {
+	docOK := ValidDocumentNo(h.PaymentRefNo)
+	if !docOK {
 		ps.add(prefix+".PaymentRefNo", "must match '<Type> <Series>/<Number>' (1..60 chars)")
 	}
 	if !ValidATCUD(h.ATCUD) {
 		ps.add(prefix+".ATCUD", "must match '<ValidationCode>-<Seq>' (or '0-<Seq>')")
+	} else if docOK && !atcudMatchesDocNo(h.ATCUD, h.PaymentRefNo) {
+		ps.add(prefix+".ATCUD", "sequence number must match the sequence number in PaymentRefNo")
 	}
 	if !ValidDate(h.TransactionDate) {
 		ps.add(prefix+".TransactionDate", "must be a valid YYYY-MM-DD date")
@@ -820,8 +837,8 @@ func (h PaymentHeader) check(ps *Problems, prefix string) {
 	if _, ok := Find(PaymentTypes, h.PaymentType); !ok {
 		ps.add(prefix+".PaymentType", "must be RC")
 	}
-	if h.CustomerTaxID == "" || utf8.RuneCountInString(h.CustomerTaxID) > 30 {
-		ps.add(prefix+".CustomerTaxID", "must be 1..30 characters")
+	if !validText(h.CustomerTaxID, 1, 30) {
+		ps.add(prefix+".CustomerTaxID", "must be 1..30 printable characters")
 	} else if h.CustomerTaxIDCountry == "PT" && !ValidNIF(h.CustomerTaxID) {
 		ps.add(prefix+".CustomerTaxID", "must be a valid 9-digit Portuguese NIF when CustomerTaxIDCountry is PT")
 	}
@@ -1070,12 +1087,41 @@ func (req DeletePaymentRequest) MarshalXMLBody() ([]byte, error) {
 
 // ---- Client methods for all 9 fatcorews operations ----
 
-func (c *Client) callFatcore(ctx context.Context, body []byte) (FatcoreResponse, error) {
+var fatcoreRespElems = map[string]string{
+	"RegisterInvoice":     "RegisterInvoiceResponse",
+	"ChangeInvoiceStatus": "ChangeInvoiceStatusResponse",
+	"DeleteInvoice":       "DeleteInvoiceResponse",
+	"RegisterWork":        "RegisterWorkResponse",
+	"ChangeWorkStatus":    "ChangeWorkStatusResponse",
+	"DeleteWork":          "DeleteWorkResponse",
+	"RegisterPayment":     "RegisterPaymentResponse",
+	"ChangePaymentStatus": "ChangePaymentStatusResponse",
+	"DeletePayment":       "DeletePaymentResponse",
+}
+
+// SendFatcoreXML sends a pre-marshaled fatcorews SOAP Body XML directly to AT without re-marshaling,
+// failing closed if the expected response element, <Response>, or <CodigoResposta> is missing.
+func (c *Client) SendFatcoreXML(ctx context.Context, opName string, body []byte) (FatcoreResponse, error) {
+	wantElem, ok := fatcoreRespElems[opName]
+	if !ok {
+		return FatcoreResponse{}, fmt.Errorf("efatura: unknown fatcorews operation %q", opName)
+	}
 	var out xmlFatcoreResponseEnvelope
-	if err := c.call(ctx, c.fatcoreURL, "", body, &out); err != nil {
+	if err := c.call(ctx, c.fatcoreURL, "", wantElem, body, &out); err != nil {
 		return FatcoreResponse{}, err
 	}
-	return out.Response, nil
+	if out.Response == nil {
+		return FatcoreResponse{}, errors.New("efatura: AT fatcorews response missing <Response>")
+	}
+	code, err := parseRequiredXMLInt(out.Response.Code, "CodigoResposta")
+	if err != nil {
+		return FatcoreResponse{}, err
+	}
+	return FatcoreResponse{
+		Code:          code,
+		Message:       out.Response.Message,
+		OperationDate: out.Response.OperationDate,
+	}, nil
 }
 
 // RegisterInvoice submits an invoice to AT fatcorews.
@@ -1084,7 +1130,7 @@ func (c *Client) RegisterInvoice(ctx context.Context, req RegisterInvoiceRequest
 	if err != nil {
 		return FatcoreResponse{}, err
 	}
-	return c.callFatcore(ctx, body)
+	return c.SendFatcoreXML(ctx, "RegisterInvoice", body)
 }
 
 // ChangeInvoiceStatus updates the status of a previously submitted invoice in AT fatcorews.
@@ -1093,7 +1139,7 @@ func (c *Client) ChangeInvoiceStatus(ctx context.Context, req ChangeInvoiceStatu
 	if err != nil {
 		return FatcoreResponse{}, err
 	}
-	return c.callFatcore(ctx, body)
+	return c.SendFatcoreXML(ctx, "ChangeInvoiceStatus", body)
 }
 
 // DeleteInvoice deletes previously submitted invoice(s) in AT fatcorews.
@@ -1102,7 +1148,7 @@ func (c *Client) DeleteInvoice(ctx context.Context, req DeleteInvoiceRequest) (F
 	if err != nil {
 		return FatcoreResponse{}, err
 	}
-	return c.callFatcore(ctx, body)
+	return c.SendFatcoreXML(ctx, "DeleteInvoice", body)
 }
 
 // RegisterWork submits a work/conference document to AT fatcorews.
@@ -1111,7 +1157,7 @@ func (c *Client) RegisterWork(ctx context.Context, req RegisterWorkRequest) (Fat
 	if err != nil {
 		return FatcoreResponse{}, err
 	}
-	return c.callFatcore(ctx, body)
+	return c.SendFatcoreXML(ctx, "RegisterWork", body)
 }
 
 // ChangeWorkStatus updates the status of a previously submitted work document in AT fatcorews.
@@ -1120,7 +1166,7 @@ func (c *Client) ChangeWorkStatus(ctx context.Context, req ChangeWorkStatusReque
 	if err != nil {
 		return FatcoreResponse{}, err
 	}
-	return c.callFatcore(ctx, body)
+	return c.SendFatcoreXML(ctx, "ChangeWorkStatus", body)
 }
 
 // DeleteWork deletes previously submitted work document(s) in AT fatcorews.
@@ -1129,7 +1175,7 @@ func (c *Client) DeleteWork(ctx context.Context, req DeleteWorkRequest) (Fatcore
 	if err != nil {
 		return FatcoreResponse{}, err
 	}
-	return c.callFatcore(ctx, body)
+	return c.SendFatcoreXML(ctx, "DeleteWork", body)
 }
 
 // RegisterPayment submits a cash-VAT payment receipt to AT fatcorews.
@@ -1138,7 +1184,7 @@ func (c *Client) RegisterPayment(ctx context.Context, req RegisterPaymentRequest
 	if err != nil {
 		return FatcoreResponse{}, err
 	}
-	return c.callFatcore(ctx, body)
+	return c.SendFatcoreXML(ctx, "RegisterPayment", body)
 }
 
 // ChangePaymentStatus updates the status of a previously submitted payment receipt in AT fatcorews.
@@ -1147,7 +1193,7 @@ func (c *Client) ChangePaymentStatus(ctx context.Context, req ChangePaymentStatu
 	if err != nil {
 		return FatcoreResponse{}, err
 	}
-	return c.callFatcore(ctx, body)
+	return c.SendFatcoreXML(ctx, "ChangePaymentStatus", body)
 }
 
 // DeletePayment deletes previously submitted payment receipt(s) in AT fatcorews.
@@ -1156,5 +1202,5 @@ func (c *Client) DeletePayment(ctx context.Context, req DeletePaymentRequest) (F
 	if err != nil {
 		return FatcoreResponse{}, err
 	}
-	return c.callFatcore(ctx, body)
+	return c.SendFatcoreXML(ctx, "DeletePayment", body)
 }

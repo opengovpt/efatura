@@ -20,12 +20,36 @@ var (
 	reTaxCode          = regexp.MustCompile(`^(RED|INT|NOR|ISE|OUT|[a-zA-Z0-9.]+|NS|NA)$`)
 	reEACCode          = regexp.MustCompile(`^[0-9]{5}$`)
 	reValidationCode   = regexp.MustCompile(`^[A-Za-z0-9]{8}$`)
-	reATCUD            = regexp.MustCompile(`^(0|[A-Za-z0-9]{8})-[1-9][0-9]{0,24}$`)
-	reISO2             = regexp.MustCompile(`^[A-Z]{2}$`)
-	reDigits           = regexp.MustCompile(`^[0-9]+$`)
-	rePostalCodePT     = regexp.MustCompile(`^[0-9]{4}-[0-9]{3}$`)
-	reDecimal          = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
+	// Portaria n.º 195/2020: "<ValidationCode>-<Seq>" (or "0-<Seq>" when no series validation code was communicated).
+	reATCUD        = regexp.MustCompile(`^(0|[A-Za-z0-9]{8})-[1-9][0-9]{0,24}$`)
+	reDigits       = regexp.MustCompile(`^[0-9]+$`)
+	rePostalCodePT = regexp.MustCompile(`^[0-9]{4}-[0-9]{3}$`)
+	reDecimal      = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
+	reDateISO      = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}$`)
+	reDateTimeISO  = regexp.MustCompile(`^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})?$`)
 )
+
+// hasControlChars reports whether s contains invalid UTF-8 or any XML-hostile control character
+// (C0 controls 0x00..0x1F, DEL 0x7F, C1 controls 0x80..0x9F, or U+FFFE/U+FFFF).
+func hasControlChars(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == 0xFFFE || r == 0xFFFF {
+			return true
+		}
+	}
+	return false
+}
+
+func validText(s string, minLen, maxLen int) bool {
+	if hasControlChars(s) {
+		return false
+	}
+	n := utf8.RuneCountInString(s)
+	return n >= minLen && n <= maxLen
+}
 
 // ValidNIF reports whether s is a syntactically valid 9-digit Portuguese NIF
 // (valid prefix and mod-11 check digit, including 999999990 for final consumer).
@@ -63,22 +87,36 @@ func ValidNIF(s string) bool {
 }
 
 // ValidDocumentNo reports whether s matches Fatcorews.wsdl's DocumentNumber / InvoiceNo / PaymentRefNo rule:
-// 1..60 characters matching `[^ ]+ [^/^ ]+/[0-9]+` (e.g. "FT A2026/1").
+// 1..60 characters without control characters matching `[^ ]+ [^/^ ]+/[0-9]+` (e.g. "FT A2026/1").
 func ValidDocumentNo(s string) bool {
-	n := utf8.RuneCountInString(s)
-	return n >= 1 && n <= 60 && reDocNo.MatchString(s)
+	return validText(s, 1, 60) && reDocNo.MatchString(s)
 }
 
-// ValidValidationCode reports whether s is an 8-character alphanumeric AT series validation code.
+// ValidValidationCode reports whether s is an 8-character uppercase alphanumeric AT series validation code.
 func ValidValidationCode(s string) bool {
 	return reValidationCode.MatchString(s)
 }
 
 // ValidATCUD reports whether s matches Portaria n.º 195/2020's ATCUD format:
-// `<validationCode>-<seq>` where validationCode is "0" or an 8-character alphanumeric code,
-// and seq is a positive integer up to 25 digits (and total length <= 100).
+// `<validationCode>-<seq>` where validationCode is "0" (when no series code was communicated)
+// or an 8-character uppercase alphanumeric code, and seq is a positive integer up to 25 digits (length <= 100).
 func ValidATCUD(s string) bool {
 	return len(s) <= 100 && reATCUD.MatchString(s)
+}
+
+// atcudMatchesDocNo verifies that the sequence number after '-' in atcud matches the
+// numeric sequence after the last '/' in docNo (ignoring any leading zeros in docNo).
+func atcudMatchesDocNo(atcud, docNo string) bool {
+	_, atcudSeq, ok := strings.Cut(atcud, "-")
+	if !ok || atcudSeq == "" {
+		return false
+	}
+	slash := strings.LastIndexByte(docNo, '/')
+	if slash < 0 || slash+1 >= len(docNo) {
+		return false
+	}
+	docSeq := strings.TrimLeft(docNo[slash+1:], "0")
+	return docSeq != "" && docSeq == atcudSeq
 }
 
 // FormatATCUD formats an ATCUD value (`<validationCode>-<seq>`) from an AT series validation code
@@ -92,40 +130,50 @@ func FormatATCUD(validationCode string, seq uint64) (string, error) {
 		code = "0"
 	}
 	if code != "0" && !ValidValidationCode(code) {
-		return "", fmt.Errorf("validation code must be \"0\" or 8 alphanumeric characters")
+		return "", fmt.Errorf("validation code must be \"0\" or 8 uppercase alphanumeric characters")
 	}
 	return code + "-" + strconv.FormatUint(seq, 10), nil
 }
 
-// ValidHashCharacters reports whether s matches Fatcorews.wsdl's HashCharacters pattern (`[0]|[^^]{4}`).
+// ValidHashCharacters reports whether s matches Fatcorews.wsdl's HashCharacters pattern (`[0]|[^^]{4}`)
+// without control characters.
 func ValidHashCharacters(s string) bool {
-	return reHashChars.MatchString(s)
+	return !hasControlChars(s) && reHashChars.MatchString(s)
 }
 
-// ValidDate reports whether s is a valid YYYY-MM-DD calendar date (xsd:date).
+// ValidDate reports whether s is a valid YYYY-MM-DD calendar date (xsd:date, year >= 0001).
 func ValidDate(s string) bool {
-	if len(s) != 10 {
+	if !reDateISO.MatchString(s) || strings.HasPrefix(s, "0000-") {
 		return false
 	}
 	t, err := time.Parse("2006-01-02", s)
 	return err == nil && t.Format("2006-01-02") == s
 }
 
-// ValidDateTime reports whether s is a valid xsd:dateTime timestamp
-// (YYYY-MM-DDTHH:MM:SS, with optional fractional seconds and Z / ±HH:MM offset).
+// ValidDateTime reports whether s is a valid strict xsd:dateTime timestamp
+// (YYYY-MM-DDTHH:MM:SS[.frac][Z|±HH:MM], year >= 0001). Rejects single-digit hours and comma fractions.
 func ValidDateTime(s string) bool {
-	layouts := []string{
-		"2006-01-02T15:04:05",
-		"2006-01-02T15:04:05.999999999",
-		time.RFC3339,
-		time.RFC3339Nano,
+	m := reDateTimeISO.FindStringSubmatch(s)
+	if m == nil {
+		return false
 	}
-	for _, layout := range layouts {
-		if _, err := time.Parse(layout, s); err == nil {
-			return true
+	if !ValidDate(m[1]) {
+		return false
+	}
+	if _, err := time.Parse("15:04:05", m[2]); err != nil {
+		return false
+	}
+	if tz := m[4]; tz != "" && tz != "Z" {
+		if len(tz) != 6 || (tz[0] != '+' && tz[0] != '-') || tz[3] != ':' {
+			return false
+		}
+		hh := int(tz[1]-'0')*10 + int(tz[2]-'0')
+		mm := int(tz[4]-'0')*10 + int(tz[5]-'0')
+		if hh > 14 || mm > 59 || (hh == 14 && mm != 0) {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // ValidMonetary reports whether s is a non-negative decimal in [0.00, 9999999999999.99]
@@ -166,13 +214,12 @@ func ValidEACCode(s string) bool {
 }
 
 // ValidSeriesID reports whether s is a valid SeriesWS series identifier:
-// 1..35 characters, no whitespace or '/' (compatible with both SeriesWS and InvoiceNo).
+// 1..35 characters, no control characters, whitespace, '/', '^', '*' or ':' (safe across SeriesWS, InvoiceNo and QR codes).
 func ValidSeriesID(s string) bool {
-	n := utf8.RuneCountInString(s)
-	if n < 1 || n > 35 {
+	if !validText(s, 1, 35) {
 		return false
 	}
-	if strings.ContainsAny(s, " \t\r\n/") {
+	if strings.ContainsAny(s, " /^*:") {
 		return false
 	}
 	return true
@@ -193,11 +240,10 @@ func validSeqString(s string) bool {
 	if len(s) < 1 || len(s) > 25 || !reDigits.MatchString(s) {
 		return false
 	}
-	// Must be >= 1 (at least one non-zero digit).
 	return strings.TrimLeft(s, "0") != ""
 }
 
-// validCertNumber validates an AT software certificate number (0..9999 for SeriesWS numCertSWFaturType).
+// validCertNumber validates an AT software certificate number (0..9999 for SeriesWS and QR field R).
 func validCertNumber(n int) bool {
 	return n >= 0 && n <= 9999
 }
@@ -207,11 +253,6 @@ func validBinaryIndicator(n int) bool {
 	return n == 0 || n == 1
 }
 
-// validISO2 reports whether s is a 2-letter uppercase ISO country code.
-func validISO2(s string) bool {
-	return reISO2.MatchString(s)
-}
-
 // ValidPostalCodePT reports whether s matches documentosTransporte.wsdl PostalCodePT (NNNN-NNN).
 func ValidPostalCodePT(s string) bool {
 	return rePostalCodePT.MatchString(s)
@@ -219,5 +260,5 @@ func ValidPostalCodePT(s string) bool {
 
 // ValidDecimal reports whether s is a non-negative decimal (SAFdecimalType / SAFmonetaryType).
 func ValidDecimal(s string) bool {
-	return reDecimal.MatchString(s)
+	return len(s) <= 32 && reDecimal.MatchString(s)
 }
