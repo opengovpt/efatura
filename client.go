@@ -1,0 +1,279 @@
+package efatura
+
+import (
+	"bytes"
+	"context"
+	"crypto/rsa"
+	"crypto/tls"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// maxResponseBytes caps SOAP responses read from AT to 4 MiB.
+const maxResponseBytes = 4 << 20
+
+// Config configures a Client for AT SeriesWS and fatcorews SOAP calls.
+type Config struct {
+	// Environment selects AT's test (default) or production endpoints when custom URLs are not set.
+	Environment Environment
+	// SeriesURL overrides the SeriesWS endpoint (optional; useful for local tests or proxies).
+	SeriesURL string
+	// FatcoreURL overrides the fatcorews endpoint (optional; useful for local tests or proxies).
+	FatcoreURL string
+	// Username is the AT Portal das Finanças sub-user identifier (e.g. "599999993/1").
+	Username string
+	// Password is the AT sub-user password. Never logged or included in errors.
+	Password string
+	// ATPublicKey is AT's RSA public key (e.g. parsed from ChavePublicaAT.cer via ParseATPublicKey).
+	ATPublicKey *rsa.PublicKey
+	// TLSConfig configures mutual TLS with AT. Ignored if HTTPClient is provided.
+	TLSConfig *tls.Config
+	// HTTPClient optionally supplies a custom HTTP client (e.g. with custom transport or timeout).
+	HTTPClient *http.Client
+	// Clock optionally supplies the current UTC time for WS-Security Created timestamps (tests).
+	Clock func() time.Time
+	// AllowInsecureHTTP permits non-loopback http:// custom URLs (for private relays/tests only).
+	AllowInsecureHTTP bool
+}
+
+// Client calls AT's SeriesWS and fatcorews SOAP 1.1 web services.
+// A Client is safe for concurrent use by multiple goroutines.
+type Client struct {
+	seriesURL  string
+	fatcoreURL string
+	username   string
+	password   string
+	atPubKey   *rsa.PublicKey
+	http       *http.Client
+	clock      func() time.Time
+}
+
+// NewClient constructs a validated AT SOAP client.
+func NewClient(cfg Config) (*Client, error) {
+	env := cfg.Environment
+	if env == "" {
+		env = EnvTest
+	}
+	var seriesURL, fatcoreURL string
+	switch env {
+	case EnvTest:
+		seriesURL, fatcoreURL = SeriesTestURL, FatcoreTestURL
+	case EnvProd:
+		seriesURL, fatcoreURL = SeriesProdURL, FatcoreProdURL
+	default:
+		return nil, fmt.Errorf("efatura: unknown environment %q (use EnvTest or EnvProd)", env)
+	}
+	if cfg.SeriesURL != "" {
+		seriesURL = cfg.SeriesURL
+	}
+	if cfg.FatcoreURL != "" {
+		fatcoreURL = cfg.FatcoreURL
+	}
+	if err := checkEndpointURL(seriesURL, cfg.AllowInsecureHTTP); err != nil {
+		return nil, fmt.Errorf("efatura: invalid SeriesURL: %w", err)
+	}
+	if err := checkEndpointURL(fatcoreURL, cfg.AllowInsecureHTTP); err != nil {
+		return nil, fmt.Errorf("efatura: invalid FatcoreURL: %w", err)
+	}
+	if cfg.Username == "" {
+		return nil, errors.New("efatura: Username is required")
+	}
+	if cfg.Password == "" {
+		return nil, errors.New("efatura: Password is required")
+	}
+	if cfg.ATPublicKey == nil {
+		return nil, errors.New("efatura: ATPublicKey is required")
+	}
+
+	hc := cfg.HTTPClient
+	if hc == nil {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		if cfg.TLSConfig != nil {
+			tr.TLSClientConfig = cfg.TLSConfig.Clone()
+		}
+		hc = &http.Client{
+			Transport: tr,
+			Timeout:   30 * time.Second,
+		}
+	}
+	clk := cfg.Clock
+	if clk == nil {
+		clk = time.Now
+	}
+
+	return &Client{
+		seriesURL:  seriesURL,
+		fatcoreURL: fatcoreURL,
+		username:   cfg.Username,
+		password:   cfg.Password,
+		atPubKey:   cfg.ATPublicKey,
+		http:       hc,
+		clock:      clk,
+	}, nil
+}
+
+// checkEndpointURL requires https:// unless the host is loopback or allowHTTP is true.
+func checkEndpointURL(raw string, allowHTTP bool) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	if u.Host == "" {
+		return errors.New("missing host")
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if allowHTTP || isLoopbackHost(u.Hostname()) {
+			return nil
+		}
+		return errors.New("plain HTTP is refused for non-loopback hosts (credentials require TLS)")
+	default:
+		return fmt.Errorf("unsupported scheme %q", u.Scheme)
+	}
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// SOAPFault represents a SOAP 1.1 <Fault> returned by AT.
+type SOAPFault struct {
+	StatusCode int    `json:"statusCode"`
+	Code       string `xml:"faultcode" json:"code"`
+	String     string `xml:"faultstring" json:"string"`
+	Actor      string `xml:"faultactor,omitempty" json:"actor,omitempty"`
+	Detail     string `xml:"detail,omitempty" json:"detail,omitempty"`
+}
+
+func (f *SOAPFault) Error() string {
+	if f.Code != "" && f.String != "" {
+		return fmt.Sprintf("AT SOAP fault %s: %s", f.Code, f.String)
+	}
+	if f.String != "" {
+		return fmt.Sprintf("AT SOAP fault: %s", f.String)
+	}
+	return fmt.Sprintf("AT SOAP fault (HTTP %d)", f.StatusCode)
+}
+
+type soapEnvelopeOut struct {
+	XMLName xml.Name       `xml:"S:Envelope"`
+	XmlnsS  string         `xml:"xmlns:S,attr"`
+	Header  soapHeaderOut  `xml:"S:Header"`
+	Body    soapRawBodyOut `xml:"S:Body"`
+}
+
+type soapHeaderOut struct {
+	Security wsseHeaderXML `xml:"wss:Security"`
+}
+
+type soapRawBodyOut struct {
+	Inner []byte `xml:",innerxml"`
+}
+
+type soapEnvelopeIn struct {
+	Body soapBodyIn `xml:"Body"`
+}
+
+type soapBodyIn struct {
+	Raw []byte `xml:",innerxml"`
+}
+
+// BuildSOAPEnvelope wraps a marshaled SOAP body element in a SOAP 1.1 envelope
+// with a freshly encrypted AT WS-Security UsernameToken header.
+func BuildSOAPEnvelope(bodyXML []byte, tok UsernameToken) ([]byte, error) {
+	env := soapEnvelopeOut{
+		XmlnsS: SOAPEnvelopeNS,
+		Header: soapHeaderOut{Security: tok.headerXML()},
+		Body:   soapRawBodyOut{Inner: bodyXML},
+	}
+	b, err := xml.Marshal(env)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(xml.Header), b...), nil
+}
+
+func (c *Client) call(ctx context.Context, endpoint string, bodyXML []byte, dst any) error {
+	tok, err := BuildUsernameToken(c.username, c.password, c.atPubKey, c.clock())
+	if err != nil {
+		return err
+	}
+	envelope, err := BuildSOAPEnvelope(bodyXML, tok)
+	if err != nil {
+		return fmt.Errorf("efatura: marshal SOAP envelope: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(envelope))
+	if err != nil {
+		return fmt.Errorf("efatura: build HTTP request: %w", err)
+	}
+	req.Header.Set("Content-Type", "text/xml; charset=utf-8")
+	req.Header.Set("SOAPAction", `""`)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("efatura: SOAP request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return fmt.Errorf("efatura: read SOAP response: %w", err)
+	}
+	if len(raw) > maxResponseBytes {
+		return fmt.Errorf("efatura: SOAP response exceeded %d bytes", maxResponseBytes)
+	}
+
+	// Attempt to decode SOAP Envelope (even on HTTP 500, where SOAP 1.1 puts Faults).
+	var env soapEnvelopeIn
+	if err := xml.Unmarshal(raw, &env); err != nil {
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("efatura: HTTP %d from AT (non-SOAP response)", resp.StatusCode)
+		}
+		return fmt.Errorf("efatura: decode SOAP envelope: %w", err)
+	}
+
+	// Find the first element inside <Body>.
+	dec := xml.NewDecoder(bytes.NewReader(env.Body.Raw))
+	for {
+		t, err := dec.Token()
+		if err == io.EOF {
+			return fmt.Errorf("efatura: empty SOAP Body (HTTP %d)", resp.StatusCode)
+		}
+		if err != nil {
+			return fmt.Errorf("efatura: parse SOAP Body: %w", err)
+		}
+		se, ok := t.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		if se.Name.Local == "Fault" {
+			var fault SOAPFault
+			if err := dec.DecodeElement(&fault, &se); err != nil {
+				return fmt.Errorf("efatura: decode SOAP Fault (HTTP %d): %w", resp.StatusCode, err)
+			}
+			fault.StatusCode = resp.StatusCode
+			return &fault
+		}
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("efatura: unexpected HTTP %d with SOAP element %s", resp.StatusCode, se.Name.Local)
+		}
+		if err := dec.DecodeElement(dst, &se); err != nil {
+			return fmt.Errorf("efatura: decode SOAP response %s: %w", se.Name.Local, err)
+		}
+		return nil
+	}
+}

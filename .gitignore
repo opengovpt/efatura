@@ -1,0 +1,7 @@
+efaturad/efaturad
+*.cer
+*.pem
+*.p12
+*.pfx
+*.key
+.env

@@ -1,0 +1,7 @@
+// The library and efaturad, developed together: efaturad builds against the library beside it.
+go 1.26.0
+
+use (
+	.
+	./efaturad
+)
