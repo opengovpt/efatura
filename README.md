@@ -13,8 +13,8 @@ endorsed by the Autoridade Tributária e Aduaneira (AT) or the Government of Por
 
 `efaturad` runs directly on your computer with a local Portuguese browser page where you inspect the
 exact validated SOAP XML before confirming any submission to AT — no Go installation needed. Download
-the file for your computer from the [latest release](https://github.com/opengovpt/efatura/releases)
-(once published) or build from source (`cd efaturad && go build .`):
+the file for your computer from the [latest release](https://github.com/opengovpt/efatura/releases/latest)
+or install with Go (`go install github.com/opengovpt/efatura/efaturad@latest`):
 
 | Computer | File |
 | --- | --- |
@@ -159,8 +159,8 @@ XML preview (with SHA-256) that only a human holding `EFATURAD_APPROVER_TOKEN` c
 `DELETE /v1/submissions?completed=true`, `DELETE /v1/submissions?all=true`). Confirmation verifies the
 SHA-256 and transmits the exact previewed XML bytes without re-marshaling.
 
-Note: until library `v0.1.0` is tagged, `efaturad/go.mod` uses a local `replace` against `..`, so run it
-from a clone of this repository. The interactive `/docs` viewer loads Stoplight Elements from `unpkg.com`.
+Install with `go install github.com/opengovpt/efatura/efaturad@latest` or run from a clone of this repository.
+The interactive `/docs` viewer loads Stoplight Elements from `unpkg.com`.
 
 ```sh
 cd efaturad
