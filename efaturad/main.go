@@ -1,14 +1,19 @@
-// Command efaturad exposes Portugal's AT e-Fatura (fatcorews), Séries/ATCUD (SeriesWS) and
-// Portaria n.º 195/2020 QR/ATCUD tools as an HTTP API (OpenAPI 3.1/3.0) and an MCP server.
+// Command efaturad exposes Portugal's AT e-Fatura (fatcorews), Séries/ATCUD (SeriesWS),
+// DocumentosTransporte and Portaria n.º 195/2020 QR/ATCUD tools as a local browser app,
+// an HTTP API (OpenAPI 3.1/3.0) and an MCP server.
 //
+//	efaturad app      on your own computer: serve the API and open efaturad's page in your browser,
+//	                  where you enter AT credentials, inspect each prepared SOAP XML and confirm it;
+//	                  running efaturad with no arguments does the same
 //	efaturad serve    serve the HTTP API and MCP endpoint (/mcp)
 //	efaturad openapi  print the OpenAPI document (3.1, or 3.0.3 with --3.0)
-//	efaturad mcp      relay a running efaturad's MCP tools over stdin/stdout
+//	efaturad mcp      relay a running efaturad's MCP tools over stdin/stdout (finds efaturad app automatically)
 //	efaturad fake     serve a pretend AT SOAP server locally to try efaturad without AT credentials
+//	efaturad version  print efaturad's version
 //
 // Offline tools (code tables, NIF checks, ATCUD formatting, QR code encode/parse) and SeriesWS
 // queries answer immediately. Every mutating AT call produces a validated XML preview that only a
-// human holding EFATURAD_APPROVER_TOKEN can confirm; no MCP tool can confirm a submission.
+// human holding the approver token (or confirming on efaturad's page) can send; no MCP tool can confirm.
 package main
 
 import (
@@ -24,6 +29,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -35,16 +41,18 @@ import (
 
 func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	if len(os.Args) < 2 {
-		log.Error("usage: efaturad serve | openapi | mcp | fake")
-		os.Exit(2)
+	// With no command (e.g. double-clicking the downloaded binary), efaturad runs as efaturad app.
+	cmd, args := "app", []string(nil)
+	if len(os.Args) > 1 {
+		cmd, args = os.Args[1], os.Args[2:]
 	}
-	cmd, args := os.Args[1], os.Args[2:]
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := untilAskedToEnd(context.Background())
 	defer stop()
 
 	var err error
 	switch cmd {
+	case "app":
+		err = runApp(ctx, log, args, os.Stderr)
 	case "serve":
 		err = serve(ctx, log, args)
 	case "openapi":
@@ -53,8 +61,10 @@ func main() {
 		err = stdio(ctx, args)
 	case "fake":
 		err = runFake(ctx, log, args)
+	case "version", "--version":
+		fmt.Printf("efaturad %s\n", version())
 	default:
-		err = fmt.Errorf("unknown command %q: efaturad serve | openapi | mcp | fake", cmd)
+		err = fmt.Errorf("unknown command %q: efaturad app | serve | openapi | mcp | fake | version", cmd)
 	}
 	if err != nil {
 		log.Error(err.Error())
@@ -62,17 +72,76 @@ func main() {
 	}
 }
 
+func untilAskedToEnd(ctx context.Context) (context.Context, context.CancelFunc) {
+	asks := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) {
+		asks = append(asks, syscall.SIGHUP)
+	}
+	return signal.NotifyContext(ctx, asks...)
+}
+
+func validateBearerToken(name, token string) error {
+	if len(token) < 24 {
+		return fmt.Errorf("set %s to at least 24 characters (openssl rand -hex 24)", name)
+	}
+	if strings.TrimSpace(token) != token {
+		return fmt.Errorf("%s must not start or end with whitespace", name)
+	}
+	distinct := map[rune]struct{}{}
+	for _, r := range token {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("%s must not contain control characters", name)
+		}
+		distinct[r] = struct{}{}
+	}
+	if len(distinct) < 8 || isPeriodicToken(token) {
+		return fmt.Errorf("%s is too weak (use openssl rand -hex 24)", name)
+	}
+	return nil
+}
+
+func isPeriodicToken(s string) bool {
+	for p := 1; p <= len(s)/2 && p <= 8; p++ {
+		if len(s)%p != 0 {
+			continue
+		}
+		if strings.Repeat(s[:p], len(s)/p) == s {
+			return true
+		}
+	}
+	return false
+}
+
 func readTokens() (reader, approver string, err error) {
 	reader, approver = os.Getenv("EFATURAD_TOKEN"), os.Getenv("EFATURAD_APPROVER_TOKEN")
 	_ = os.Unsetenv("EFATURAD_TOKEN")
 	_ = os.Unsetenv("EFATURAD_APPROVER_TOKEN")
-	switch {
-	case len(reader) < 24 || len(approver) < 24:
-		return "", "", errors.New("set EFATURAD_TOKEN and EFATURAD_APPROVER_TOKEN, each at least 24 characters (openssl rand -hex 24)")
-	case reader == approver:
+	if err := validateBearerToken("EFATURAD_TOKEN", reader); err != nil {
+		return "", "", err
+	}
+	if err := validateBearerToken("EFATURAD_APPROVER_TOKEN", approver); err != nil {
+		return "", "", err
+	}
+	if reader == approver {
 		return "", "", errors.New("EFATURAD_TOKEN and EFATURAD_APPROVER_TOKEN must differ")
 	}
 	return reader, approver, nil
+}
+
+func resolveATEndpoints(atBase, seriesURL, fatcoreURL, transportURL string) (string, string, string) {
+	if atBase != "" {
+		base := strings.TrimRight(atBase, "/")
+		if seriesURL == "" {
+			seriesURL = base + "/SeriesWSService"
+		}
+		if fatcoreURL == "" {
+			fatcoreURL = base + "/fatcorews/ws/"
+		}
+		if transportURL == "" {
+			transportURL = base + "/sgdtws/documentosTransporte/"
+		}
+	}
+	return seriesURL, fatcoreURL, transportURL
 }
 
 func serve(ctx context.Context, log *slog.Logger, args []string) error {
@@ -80,6 +149,7 @@ func serve(ctx context.Context, log *slog.Logger, args []string) error {
 	addr := fs.String("addr", "127.0.0.1:8080", "address to listen on; place TLS in front for remote callers")
 	envName := fs.String("env", string(efatura.EnvTest), "AT environment: test (default) or prod")
 	offline := fs.Bool("offline", false, "run without AT credentials (offline tools, code lists, and XML previews only)")
+	atBase := fs.String("at", "", "base URL for all three AT endpoints (shortcut for efaturad fake, e.g. http://127.0.0.1:8081)")
 	seriesURL := fs.String("series-url", "", "override AT SeriesWS endpoint URL (e.g. efaturad fake)")
 	fatcoreURL := fs.String("fatcore-url", "", "override AT fatcorews endpoint URL (e.g. efaturad fake)")
 	transportURL := fs.String("transport-url", "", "override AT DocumentosTransporte endpoint URL (e.g. efaturad fake)")
@@ -92,7 +162,11 @@ func serve(ctx context.Context, log *slog.Logger, args []string) error {
 	if err != nil {
 		return err
 	}
+	if host, _, err := net.SplitHostPort(*addr); err != nil || !loopback(host) {
+		log.Warn("binding non-loopback address over plain HTTP; place TLS in front for remote callers", "addr", *addr)
+	}
 
+	sURL, fURL, tURL := resolveATEndpoints(*atBase, *seriesURL, *fatcoreURL, *transportURL)
 	env := efatura.Environment(*envName)
 	var client *efatura.Client
 	if !*offline {
@@ -135,9 +209,9 @@ func serve(ctx context.Context, log *slog.Logger, args []string) error {
 		}
 		client, err = efatura.NewClient(efatura.Config{
 			Environment:  env,
-			SeriesURL:    *seriesURL,
-			FatcoreURL:   *fatcoreURL,
-			TransportURL: *transportURL,
+			SeriesURL:    sURL,
+			FatcoreURL:   fURL,
+			TransportURL: tURL,
 			Username:     user,
 			Password:     pass,
 			ATPublicKey:  pubKey,
@@ -157,6 +231,10 @@ func listen(ctx context.Context, log *slog.Logger, addr string, h http.Handler) 
 	if err != nil {
 		return err
 	}
+	return serveOn(ctx, log, ln, h)
+}
+
+func serveOn(ctx context.Context, log *slog.Logger, ln net.Listener, h http.Handler) error {
 	srv := &http.Server{
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,

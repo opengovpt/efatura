@@ -350,3 +350,33 @@ func TestControlCharsStrictDatesAndMultiPEM(t *testing.T) {
 		t.Fatalf("ParseATPublicKey multi-PEM failed: %v", err)
 	}
 }
+
+func TestSOAPEnvelopeAcceptsUTF8BOM(t *testing.T) {
+	priv := testRSAKey(t, 2048)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+		bom := []byte{0xEF, 0xBB, 0xBF}
+		soap := `<?xml version="1.0" encoding="UTF-8"?><S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body><ns2:consultarSeriesResponse xmlns:ns2="http://at.gov.pt/"><consultarSeriesResp><infoResultOper><codResultOper>2004</codResultOper><msgResultOper>OK</msgResultOper></infoResultOper></consultarSeriesResp></ns2:consultarSeriesResponse></S:Body></S:Envelope>`
+		_, _ = w.Write(append(bom, []byte(soap)...))
+	}))
+	defer srv.Close()
+
+	c, err := efatura.NewClient(efatura.Config{
+		Environment: efatura.EnvTest,
+		SeriesURL:   srv.URL,
+		FatcoreURL:  srv.URL,
+		Username:    "599999993/1",
+		Password:    "secret",
+		ATPublicKey: &priv.PublicKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := c.QuerySeries(context.Background(), efatura.QuerySeriesRequest{})
+	if err != nil {
+		t.Fatalf("BOM-prefixed SOAP response failed: %v", err)
+	}
+	if res.Result.Code != 2004 {
+		t.Errorf("Result.Code = %d, want 2004", res.Result.Code)
+	}
+}

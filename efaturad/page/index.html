@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="pt-PT">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>efaturad · AT e-Fatura e Séries</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <div>
+    <h1>efaturad</h1>
+    <p class="subtitle">AT · Séries/ATCUD (SeriesWS), Faturação (fatcorews) e Documentos de Transporte</p>
+  </div>
+  <p id="account" hidden>
+    <span id="who"></span>
+    <button type="button" id="disconnect" class="quiet">Desligar da AT</button>
+  </p>
+</header>
+
+<main>
+  <p id="offline" class="notice bad" role="alert" hidden>O efaturad não responde. Se o terminou, abra-o de novo.</p>
+
+  <section id="ended" hidden>
+    <h2>O efaturad está a terminar</h2>
+    <p>As credenciais foram apagadas da memória e o programa deixou de correr. Pode fechar esta página.</p>
+  </section>
+
+  <section id="connect" hidden>
+    <h2>Ligar à Autoridade Tributária</h2>
+    <p id="env-banner" class="notice" hidden></p>
+    <p id="again" class="notice" hidden>O efaturad já está ligado à AT. Para usar esta página, escreva de novo o utilizador e a senha dessa conta.</p>
+
+    <form id="form" autocomplete="off">
+      <label for="user">Subutilizador WSE / WFA / WDT (ex. 599999993/1)</label>
+      <input id="user" name="user" autocomplete="off" required maxlength="200">
+
+      <label for="password">Senha do subutilizador</label>
+      <input id="password" name="password" type="password" autocomplete="off" required maxlength="200">
+
+      <div id="cert-fields">
+        <label for="at-key">Chave pública da AT (<code>ChavePublicaAT.cer</code> ou <code>.pem</code>)</label>
+        <div class="row">
+          <input id="at-key-file" type="file" accept=".cer,.crt,.pem,.der" hidden>
+          <button type="button" id="pick-at-key" class="quiet">Escolher ficheiro .cer / .pem</button>
+          <span id="at-key-name" class="small"></span>
+        </div>
+        <textarea id="at-key" rows="4" spellcheck="false" placeholder="Cole aqui o conteúdo PEM ou escolha o ficheiro ChavePublicaAT.cer acima"></textarea>
+
+        <details id="mtls-box">
+          <summary>Certificado cliente TLS mútuo (obrigatório na AT; opcional no efaturad fake)</summary>
+          <div class="mtls-fields">
+            <label for="cli-cert">Certificado cliente (PEM)</label>
+            <div class="row">
+              <input id="cli-cert-file" type="file" accept=".pem,.crt,.cer" hidden>
+              <button type="button" id="pick-cli-cert" class="quiet">Escolher certificado PEM</button>
+            </div>
+            <textarea id="cli-cert" rows="3" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+
+            <label for="cli-key">Chave privada cliente (PEM)</label>
+            <div class="row">
+              <input id="cli-key-file" type="file" accept=".pem,.key" hidden>
+              <button type="button" id="pick-cli-key" class="quiet">Escolher chave privada PEM</button>
+            </div>
+            <textarea id="cli-key" rows="3" spellcheck="false" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
+          </div>
+        </details>
+
+        <label class="check">
+          <input id="skip-probe" type="checkbox">
+          <span>Ignorar teste inicial no SeriesWS (apenas se o subutilizador não tiver permissão WSE)</span>
+        </label>
+      </div>
+
+      <button type="submit" id="enter">Ligar à AT</button>
+      <p id="connect-error" class="notice bad" role="alert" hidden></p>
+    </form>
+
+    <p class="small">As credenciais e certificados ficam apenas na memória deste computador enquanto o efaturad estiver aberto. Nunca são escritos em ficheiros nem em registos. Se o navegador propuser guardar a senha, recuse: este endereço é do seu computador, não da AT.</p>
+  </section>
+
+  <section id="work" hidden>
+    <p id="work-env" class="notice" hidden></p>
+
+    <h2>À espera de confirmação</h2>
+    <p id="none">Nenhuma comunicação à espera. Quando a sua IA, ou um programa, preparar uma comunicação de série, fatura ou documento de transporte, aparece aqui para ler o XML exato e confirmar. Nada chega à AT sem a sua confirmação.</p>
+    <div id="pending"></div>
+
+    <div id="done-head" class="section-head" hidden>
+      <h2>Concluídas</h2>
+      <button type="button" id="clear-done" class="quiet">Limpar histórico</button>
+    </div>
+    <div id="done"></div>
+
+    <details id="ai">
+      <summary>Ligar uma IA neste computador</summary>
+      <p>Uma IA neste computador pode consultar séries comunicadas, validar NIFs, gerar códigos QR e ATCUD, e preparar comunicações para a AT. Nunca as confirma nem cancela: isso faz-se nesta página, por uma pessoa.</p>
+      <p>No <strong>Claude Desktop</strong>, em Definições, Programador, Editar configuração, junte:</p>
+      <div class="code"><pre id="desktop"></pre><button type="button" class="quiet" data-copy="desktop">Copiar</button></div>
+      <p>No <strong>Claude Code</strong>:</p>
+      <div class="code"><pre id="code"></pre><button type="button" class="quiet" data-copy="code">Copiar</button></div>
+      <p>No <strong>Codex</strong>:</p>
+      <div class="code"><pre id="codex"></pre><button type="button" class="quiet" data-copy="codex">Copiar</button></div>
+      <p>Noutro cliente MCP que arranque programas, o comando é o caminho acima e o argumento é <code>mcp</code>. O efaturad tem de estar aberto antes de a IA se ligar.</p>
+      <p class="small">A IA de um fornecedor vê o que as ferramentas devolvem, incluindo NIFs e dados de faturação. Antes de a ligar, confirme que as regras de proteção de dados da entidade o permitem.</p>
+    </details>
+  </section>
+</main>
+
+<footer>
+  <span id="version"></span>
+  <span>Projeto independente, sem ligação à Autoridade Tributária e Aduaneira (AT).</span>
+  <button type="button" id="quit" class="quiet" hidden>Terminar o efaturad</button>
+</footer>
+<script src="app.js"></script>
+</body>
+</html>
