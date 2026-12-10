@@ -165,6 +165,10 @@ func (s *service) verifyReentry(user, password string) (token string, status int
 	if s.client == nil {
 		return "", http.StatusConflict, "efaturad is not connected to AT; provide AT public key to connect"
 	}
+	return s.verifyReentryLocked(user, password)
+}
+
+func (s *service) verifyReentryLocked(user, password string) (token string, status int, detail string) {
 	now := time.Now()
 	if now.Before(s.reentryLockedUntil) {
 		return "", http.StatusTooManyRequests, "too many failed re-entry attempts; wait one minute before trying again"
@@ -198,24 +202,7 @@ func (s *service) activateSession(c *efatura.Client, user, password string) (tok
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.client != nil {
-		now := time.Now()
-		if now.Before(s.reentryLockedUntil) {
-			return "", http.StatusTooManyRequests, "too many failed re-entry attempts; wait one minute before trying again"
-		}
-		uh := sha256.Sum256([]byte(user))
-		ph := sha256.Sum256([]byte(password))
-		if (subtle.ConstantTimeCompare(uh[:], s.userHash[:]) & subtle.ConstantTimeCompare(ph[:], s.passHash[:])) != 1 {
-			s.failedReentries++
-			if s.failedReentries >= maxReentryFailures {
-				s.reentryLockedUntil = now.Add(reentryLockout)
-				s.failedReentries = 0
-				return "", http.StatusTooManyRequests, "too many failed re-entry attempts; wait one minute before trying again"
-			}
-			return "", http.StatusForbidden, "invalid AT credentials for the active session"
-		}
-		s.failedReentries = 0
-		s.reentryLockedUntil = time.Time{}
-		return s.approver, http.StatusOK, ""
+		return s.verifyReentryLocked(user, password)
 	}
 	s.client = c
 	s.user = user

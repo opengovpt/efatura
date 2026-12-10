@@ -46,6 +46,8 @@ type app struct {
 	transportURL string
 	targetLabel  string
 	customTarget bool
+	localTest    bool
+	configHash   string
 	noProbe      bool
 	reentryDelay time.Duration
 	log          *slog.Logger
@@ -87,6 +89,11 @@ func runApp(ctx context.Context, log *slog.Logger, args []string, out io.Writer)
 	}
 
 	custom := sURL != "" || fURL != "" || tURL != ""
+	allCustom := sURL != "" && fURL != "" && tURL != ""
+	if env == efatura.EnvProd && custom && !allCustom {
+		return errors.New("refusing to mix --env prod with partial AT URL overrides (non-overridden services would hit production AT); use --env test, --at, or override all three URLs")
+	}
+	localTest := env != efatura.EnvProd && allCustom && isLoopbackURL(sURL) && isLoopbackURL(fURL) && isLoopbackURL(tURL)
 	target := string(env)
 	if *atBase != "" {
 		target = *atBase
@@ -97,6 +104,8 @@ func runApp(ctx context.Context, log *slog.Logger, args []string, out io.Writer)
 	} else if tURL != "" {
 		target = tURL
 	}
+	cfgSum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%t", env, sURL, fURL, tURL, *noProbe)))
+	cfgHash := hex.EncodeToString(cfgSum[:16])
 
 	// efaturad app reads no AT account and no token from the environment; the browser it opens inherits none.
 	for _, k := range []string{
@@ -119,7 +128,7 @@ func runApp(ctx context.Context, log *slog.Logger, args []string, out io.Writer)
 
 	if n, err := readNote(); err == nil {
 		if page, st, ok := runningState(ctx, n); ok {
-			if st.Env != string(env) || st.Target != target || st.CustomTarget != custom {
+			if st.Env != string(env) || st.Target != target || st.CustomTarget != custom || st.ConfigHash != cfgHash {
 				return fmt.Errorf("efaturad app is already running for %s (%s) at %s; stop it before starting one for %s (%s)",
 					st.Env, st.Target, page, env, target)
 			}
@@ -141,6 +150,8 @@ func runApp(ctx context.Context, log *slog.Logger, args []string, out io.Writer)
 		transportURL: tURL,
 		targetLabel:  target,
 		customTarget: custom,
+		localTest:    localTest,
+		configHash:   cfgHash,
 		noProbe:      *noProbe,
 		reentryDelay: 500 * time.Millisecond,
 		log:          log,
@@ -181,6 +192,11 @@ func loopback(host string) bool {
 	}
 	ip := net.ParseIP(strings.Trim(host, "[]"))
 	return ip != nil && ip.IsLoopback()
+}
+
+func isLoopbackURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && loopback(u.Hostname())
 }
 
 func (a *app) local(h http.Handler) http.Handler {
@@ -233,6 +249,8 @@ type (
 		Env          string `json:"env"`
 		Target       string `json:"target"`
 		CustomTarget bool   `json:"customTarget"`
+		LocalTest    bool   `json:"localTest"`
+		ConfigHash   string `json:"configHash,omitempty"`
 		Connected    bool   `json:"connected"`
 		Proof        string `json:"proof,omitempty"`
 	}
@@ -281,6 +299,8 @@ func (a *app) routes() {
 			Env:          string(a.env),
 			Target:       a.targetLabel,
 			CustomTarget: a.customTarget,
+			LocalTest:    a.localTest,
+			ConfigHash:   a.configHash,
 			Connected:    connected,
 		}
 		if n := r.URL.Query().Get("n"); n != "" && len(n) <= 64 {
@@ -397,10 +417,9 @@ func (a *app) connect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Re-entry path: if no AT public key was supplied (or efaturad is already connected), verify against
-	// the active session atomically. verifyReentry never returns a token if disconnected in between.
-	hasKeyInput := strings.TrimSpace(in.ATPublicKeyPEM) != "" || strings.TrimSpace(in.ATPublicKeyBase64) != ""
-	if _, already := a.s.hasSession(); already || !hasKeyInput {
+	// Re-entry path when efaturad is already connected: verify atomically under s.mu.Lock().
+	// verifyReentry never returns a token if another tab disconnected in between (returns 409).
+	if _, already := a.s.hasSession(); already {
 		tok, status, detail := a.s.verifyReentry(in.User, in.Password)
 		if status == http.StatusOK {
 			answer(w, http.StatusOK, map[string]string{"token": tok})

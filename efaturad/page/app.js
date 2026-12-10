@@ -93,11 +93,17 @@ function bytesToBase64(bytes) {
 
 function describeEnv(st) {
   if (!st) return {text: '', bad: false};
-  if (st.customTarget) {
+  if (st.env === 'prod') {
+    if (st.customTarget) {
+      return {text: 'Atenção: ambiente de PRODUÇÃO via endereço personalizado (' + st.target + '). Confirme o destino antes de enviar.', bad: true};
+    }
+    return {text: 'Atenção: ambiente de PRODUÇÃO da AT. Cada confirmação transmite documentos fiscais reais.', bad: true};
+  }
+  if (st.localTest) {
     return {text: 'Este efaturad aponta para um servidor de teste local (' + st.target + '), não para a AT verdadeira.', bad: false};
   }
-  if (st.env === 'prod') {
-    return {text: 'Atenção: ambiente de PRODUÇÃO da AT. Cada confirmação transmite documentos fiscais reais.', bad: true};
+  if (st.customTarget) {
+    return {text: 'Ambiente de testes da AT com endereço personalizado (' + st.target + ').', bad: false};
   }
   return {text: 'Ambiente de testes da AT (portas 722, 723 e 701).', bad: false};
 }
@@ -113,7 +119,16 @@ async function refresh() {
         const a = await r.json();
         user = a.user;
         const envDesc = describeEnv(state);
-        const where = state && state.customTarget ? 'No servidor de teste (' + a.target + ')' : (a.env === 'prod' ? 'Na AT (produção)' : 'Na AT (testes)');
+        let where;
+        if (a.env === 'prod' || (state && state.env === 'prod')) {
+          where = state && state.customTarget ? 'Na AT (PRODUÇÃO · ' + a.target + ')' : 'Na AT (produção)';
+        } else if (state && state.localTest) {
+          where = 'No servidor de teste local (' + a.target + ')';
+        } else if (state && state.customTarget) {
+          where = 'Na AT (testes · ' + a.target + ')';
+        } else {
+          where = 'Na AT (testes)';
+        }
         $('who').textContent = where + ' como ' + user;
         $('work-env').textContent = envDesc.text;
         $('work-env').className = 'notice' + (envDesc.bad ? ' bad' : '');
@@ -226,10 +241,14 @@ function waiting(c, p) {
 function ask(c, p) {
   c.confirming = true;
   let target;
-  if (state && state.customTarget) {
-    target = 'o servidor de teste (' + state.target + ')';
-  } else if (p.environment === 'prod' || (state && state.env === 'prod')) {
-    target = 'a AT de PRODUÇÃO';
+  if (p.environment === 'prod' || (state && state.env === 'prod')) {
+    target = state && state.customTarget
+      ? 'a AT de PRODUÇÃO (' + state.target + ')'
+      : 'a AT de PRODUÇÃO';
+  } else if (state && state.localTest) {
+    target = 'o servidor de teste local (' + state.target + ')';
+  } else if (state && state.customTarget) {
+    target = 'o ambiente de testes (' + state.target + ')';
   } else if (p.environment === 'test') {
     target = 'a AT de testes';
   } else {
@@ -375,8 +394,10 @@ $('form').addEventListener('submit', async (ev) => {
     } else {
       if (j.at) err.textContent = 'A AT recusou as credenciais: «' + j.at + '»';
       else if (r.status === 429) err.textContent = 'Demasiadas tentativas falhadas. Aguarde um minuto antes de tentar novamente.';
-      else if (r.status === 409) err.textContent = 'O efaturad não está ligado ou mudou de estado. Atualize a página e tente novamente.';
-      else err.textContent = j.detail || ('Não foi possível ligar (erro ' + r.status + ').');
+      else if (r.status === 409) {
+        err.textContent = 'O efaturad não está ligado ou mudou de estado. Escolha a chave pública da AT e tente novamente.';
+        void refresh();
+      } else err.textContent = j.detail || ('Não foi possível ligar (erro ' + r.status + ').');
       err.hidden = false;
     }
   } catch (e) {

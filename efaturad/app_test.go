@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -56,6 +57,7 @@ func testEfaturadApp(t *testing.T) (*app, *fake.Server, string, *bytes.Buffer, c
 		transportURL: tURL,
 		targetLabel:  atSrv.URL,
 		customTarget: true,
+		localTest:    true,
 		reentryDelay: 10 * time.Millisecond, // fast in tests while exercising the penalty path
 		log:          logger,
 		quit:         quit,
@@ -224,8 +226,16 @@ func TestAppConnectConfirmClearDisconnectAndQuit(t *testing.T) {
 	if tok, status, _ := a.s.activateSession(nil, appATUser, appATPass); status != http.StatusConflict || tok != "" {
 		t.Fatalf("activateSession(nil) = (%d, %q), want (409, \"\")", status, tok)
 	}
+	// First connect without AT public key must return 400 naming the missing key (not 409).
+	resp, body := postConnect(map[string]any{
+		"user":     appATUser,
+		"password": appATPass,
+	})
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "ChavePublicaAT.cer") {
+		t.Fatalf("first connect without AT public key = %d %s, want 400 naming ChavePublicaAT.cer", resp.StatusCode, body)
+	}
 	// S2 regression: untrusted skipProbe JSON field is rejected (400).
-	resp, _ := postConnect(map[string]any{
+	resp, _ = postConnect(map[string]any{
 		"user":           appATUser,
 		"password":       appWrongPass,
 		"atPublicKeyPEM": string(f.CertPEM),
@@ -245,7 +255,7 @@ func TestAppConnectConfirmClearDisconnectAndQuit(t *testing.T) {
 		"softwareCertNumber": 1234,
 		"processingMethod":   "PI",
 	}
-	resp, body := doJSON(t, http.MethodPost, base+"/v1/submissions/series/register", testReader, regPayload)
+	resp, body = doJSON(t, http.MethodPost, base+"/v1/submissions/series/register", testReader, regPayload)
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("prepare before connect = %d %s, want 409", resp.StatusCode, body)
 	}
@@ -542,19 +552,79 @@ func TestAppSecurityRacesAndMCPScrubbing(t *testing.T) {
 		}
 	}
 
-	// Verify SSE streaming (subscriptions/listen) flushes immediately without hanging.
+	// Verify real SEP-2575 (2026-07-28) SSE streaming (subscriptions/listen) commits headers and
+	// flushes notifications/subscriptions/acknowledged immediately without hanging.
+	const sepMeta = `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}`
 	listenCtx, listenCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer listenCancel()
-	listenReq, _ := http.NewRequestWithContext(listenCtx, http.MethodPost, base+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":7,"method":"subscriptions/listen"}`))
+	listenReq, _ := http.NewRequestWithContext(listenCtx, http.MethodPost, base+"/mcp", strings.NewReader(
+		`{"jsonrpc":"2.0","id":7,"method":"subscriptions/listen","params":{`+sepMeta+`,"notifications":{"toolsListChanged":true}}}`))
 	listenReq.Header.Set("Content-Type", "application/json")
 	listenReq.Header.Set("Accept", "application/json, text/event-stream")
 	listenReq.Header.Set("Authorization", "Bearer "+testReader)
+	listenReq.Header.Set("Mcp-Protocol-Version", "2026-07-28")
+	listenReq.Header.Set("Mcp-Method", "subscriptions/listen")
 	listenResp, err := http.DefaultClient.Do(listenReq)
 	if err != nil {
 		t.Fatalf("subscriptions/listen hung or failed: %v", err)
 	}
+	if listenResp.StatusCode != http.StatusOK || !strings.HasPrefix(listenResp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("listen: want 200 text/event-stream, got %d %q", listenResp.StatusCode, listenResp.Header.Get("Content-Type"))
+	}
+	sc := bufio.NewScanner(listenResp.Body)
+	acked := false
+	for sc.Scan() {
+		if strings.Contains(sc.Text(), "notifications/subscriptions/acknowledged") {
+			acked = true
+			break
+		}
+	}
+	if !acked {
+		t.Fatalf("listen: acknowledged event not flushed before deadline: %v", sc.Err())
+	}
 	listenCancel()
 	listenResp.Body.Close()
+
+	// Verify 4xx JSON-RPC protocol negotiation (-32022) preserves 400 application/json, 64-bit id,
+	// and data.supported while dropping caller-controlled data.requested and PII.
+	badVer := "2099-NIF-509876543"
+	negReq, _ := http.NewRequest(http.MethodPost, base+"/mcp", strings.NewReader(
+		`{"jsonrpc":"2.0","id":9007199254740993,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"`+badVer+`"}}}`))
+	negReq.Header.Set("Content-Type", "application/json")
+	negReq.Header.Set("Accept", "application/json, text/event-stream")
+	negReq.Header.Set("Mcp-Protocol-Version", badVer)
+	negReq.Header.Set("Mcp-Method", "tools/list")
+	negReq.Header.Set("Authorization", "Bearer "+testReader)
+	negResp, err := http.DefaultClient.Do(negReq)
+	if err != nil {
+		t.Fatalf("-32022 request: %v", err)
+	}
+	negBody, _ := io.ReadAll(negResp.Body)
+	negResp.Body.Close()
+	if negResp.StatusCode != http.StatusBadRequest || !strings.HasPrefix(negResp.Header.Get("Content-Type"), "application/json") {
+		t.Fatalf("-32022: want 400 application/json, got %d %q: %s", negResp.StatusCode, negResp.Header.Get("Content-Type"), negBody)
+	}
+	if strings.Contains(string(negBody), "509876543") {
+		t.Fatalf("-32022 leaked requested version: %s", negBody)
+	}
+	if !strings.Contains(string(negBody), `"id":9007199254740993`) {
+		t.Fatalf("-32022 lost 64-bit id: %s", negBody)
+	}
+	var negMsg struct {
+		Error struct {
+			Code int                        `json:"code"`
+			Data map[string]json.RawMessage `json:"data"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(negBody, &negMsg); err != nil || negMsg.Error.Code != -32022 {
+		t.Fatalf("-32022 bad JSON-RPC error: err=%v body=%s", err, negBody)
+	}
+	if _, ok := negMsg.Error.Data["supported"]; !ok {
+		t.Fatalf("-32022 dropped data.supported: %s", negBody)
+	}
+	if _, ok := negMsg.Error.Data["requested"]; ok {
+		t.Fatalf("-32022 kept data.requested: %s", negBody)
+	}
 }
 
 func TestAppNoteLifecycleProofOfLifeAndMCPDiscovery(t *testing.T) {
@@ -607,12 +677,26 @@ func TestAppNoteLifecycleProofOfLifeAndMCPDiscovery(t *testing.T) {
 		t.Errorf("second runApp output = %q, want 'já estava aberto'", out2.String())
 	}
 
-	// N2 regression: second efaturad app with DIFFERENT --env or --at refuses instead of silently opening mismatched target!
-	if err := runApp(context.Background(), slog.New(slog.DiscardHandler), []string{"--env", "prod", "--no-browser"}, io.Discard); err == nil {
-		t.Fatal("second runApp with --env prod silently attached to running --env test instance")
+	// N2 regression: second efaturad app with DIFFERENT --env, --at, individual URL override, or --no-probe refuses!
+	for _, mismatched := range [][]string{
+		{"--env", "prod", "--no-browser"},
+		{"--at", "http://127.0.0.1:8081", "--no-browser"},
+		{"--transport-url", "http://127.0.0.1:8081", "--no-browser"},
+		{"--no-probe", "--no-browser"},
+	} {
+		if err := runApp(context.Background(), slog.New(slog.DiscardHandler), mismatched, io.Discard); err == nil {
+			t.Fatalf("second runApp(%v) silently attached to running --env test instance", mismatched)
+		}
 	}
-	if err := runApp(context.Background(), slog.New(slog.DiscardHandler), []string{"--at", "http://127.0.0.1:8081", "--no-browser"}, io.Discard); err == nil {
-		t.Fatal("second runApp with --at silently attached to running --env test instance")
+
+	// Refuse --env prod combined with partial AT URL overrides (non-overridden services would hit real production AT).
+	for _, partialProd := range [][]string{
+		{"--env", "prod", "--series-url", "http://127.0.0.1:8081", "--no-browser"},
+		{"--env", "prod", "--fatcore-url", "http://127.0.0.1:8081", "--transport-url", "http://127.0.0.1:8081", "--no-browser"},
+	} {
+		if err := runApp(context.Background(), slog.New(slog.DiscardHandler), partialProd, io.Discard); err == nil {
+			t.Fatalf("runApp(%v) unexpectedly allowed partial URL overrides with --env prod", partialProd)
+		}
 	}
 
 	// Zero-config MCP relay via fromNote works across app restart.
