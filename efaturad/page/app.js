@@ -77,8 +77,8 @@ function save(text, name) {
 }
 
 function quoted(path) {
-  if (/^[\w/.:\\-]+$/.test(path)) return path;
-  if (path.includes('\\')) return '"' + path + '"';
+  if (/^[\w/.:-]+$/.test(path) || /^([A-Za-z]:\\|\\\\)[\w\\/.:-]+$/.test(path)) return path;
+  if (/^[A-Za-z]:\\/.test(path) || path.startsWith('\\\\')) return '"' + path + '"';
   return "'" + path.replace(/'/g, "'\\''") + "'";
 }
 
@@ -225,7 +225,16 @@ function waiting(c, p) {
 
 function ask(c, p) {
   c.confirming = true;
-  const target = state && state.customTarget ? 'o servidor de teste (' + state.target + ')' : (p.environment === 'prod' ? 'a AT de PRODUÇÃO' : 'a AT de testes');
+  let target;
+  if (state && state.customTarget) {
+    target = 'o servidor de teste (' + state.target + ')';
+  } else if (p.environment === 'prod' || (state && state.env === 'prod')) {
+    target = 'a AT de PRODUÇÃO';
+  } else if (p.environment === 'test') {
+    target = 'a AT de testes';
+  } else {
+    target = 'o ambiente «' + p.environment + '»';
+  }
   const text = 'Vai enviar «' + (OPS[p.operation] || p.operation) + '» (' + p.service + ') para ' + target +
     ', na conta ' + user + '. O efaturad verifica o SHA-256 e envia exatamente este XML. Não pode ser desfeito automaticamente.';
   c.actions.replaceChildren(
@@ -349,7 +358,6 @@ $('form').addEventListener('submit', async (ev) => {
       else body.atPublicKeyPEM = $('at-key').value;
       if ($('cli-cert').value.trim()) body.clientCertPEM = $('cli-cert').value;
       if ($('cli-key').value.trim()) body.clientKeyPEM = $('cli-key').value;
-      if ($('skip-probe').checked) body.skipProbe = true;
     }
     const r = await fetch('/app/connect', {
       method: 'POST',
@@ -366,7 +374,8 @@ $('form').addEventListener('submit', async (ev) => {
       await refresh();
     } else {
       if (j.at) err.textContent = 'A AT recusou as credenciais: «' + j.at + '»';
-      else if (r.status === 409) err.textContent = 'O efaturad já está ligado à AT com outro utilizador. Entre com essa conta ou termine o efaturad.';
+      else if (r.status === 429) err.textContent = 'Demasiadas tentativas falhadas. Aguarde um minuto antes de tentar novamente.';
+      else if (r.status === 409) err.textContent = 'O efaturad não está ligado ou mudou de estado. Atualize a página e tente novamente.';
       else err.textContent = j.detail || ('Não foi possível ligar (erro ' + r.status + ').');
       err.hidden = false;
     }

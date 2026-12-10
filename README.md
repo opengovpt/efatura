@@ -27,21 +27,36 @@ The binaries are not code-signed: Windows SmartScreen asks for confirmation ("Mo
 and macOS Gatekeeper asks you to allow the app in System Settings -> Privacy & Security on the first run.
 Verify downloads against `SHA256SUMS`.
 
-Open `efaturad` (no arguments needed; equivalent to `efaturad app --env test`; pass `--env prod` for
-AT production, or `--at http://127.0.0.1:8081` against `efaturad fake`):
+Open `efaturad` (running `efaturad` with no arguments starts `efaturad app --env test` and opens your
+browser; pass `--env prod` for AT production, `--at http://127.0.0.1:8081` against `efaturad fake`,
+or `--no-probe` only if your AT sub-user lacks `WSE` SeriesWS read permission; scripts and containers
+should pass an explicit subcommand such as `efaturad serve` or `efaturad openapi`):
 
 - Listens **only on this computer** (`127.0.0.1:8080`, or a free local port if busy) and opens a local
-  Portuguese page in your browser with strict CSP (`default-src 'none'`) and zero external requests.
+  Portuguese page in your browser. The local page itself runs with strict CSP (`default-src 'none'`)
+  and makes zero external requests (if you manually open `/docs`, that OpenAPI viewer loads Stoplight
+  Elements from `unpkg.com`).
 - Enter your AT sub-user (`WSE`/`WFA`/`WDT`), password, AT public key (`ChavePublicaAT.cer` / `.pem`),
-  and (for real AT) your mutual-TLS client certificate and key. Credentials live **in memory only** and
-  are never written to disk or logged.
-- `efaturad app` creates two random per-run tokens: the **reader** token is written to
-  `~/.config/efaturad/app.json` (`0600`) so `efaturad mcp` connects with zero tokens or flags (checking
-  an HMAC proof-of-life before sending the token). The **approver** token lives **only in your browser
-  page's memory** and is never written to disk or exposed to MCP.
+  and (for real AT) your mutual-TLS client certificate and key. By default `efaturad app` verifies your
+  credentials against AT SeriesWS before activating the session. Credentials live **in memory only**
+  and are never written to disk or logged.
+- `efaturad app` creates a random **reader** token written to `efaturad/app.json` inside your OS user
+  configuration directory (`$XDG_CONFIG_HOME/efaturad/app.json` or `~/.config/efaturad/app.json` on Linux,
+  `~/Library/Application Support/efaturad/app.json` on macOS, `%AppData%\efaturad\app.json` on Windows;
+  mode `0600` on Unix) so `efaturad mcp` connects with zero tokens or flags (checking an HMAC
+  proof-of-life before sending the token). A fresh **approver** token is minted on every connect and
+  rotated on every disconnect; it lives **only in your browser page's memory**, is never written to
+  disk, and is never accepted by `/mcp`.
 - When an AI (Claude Desktop, Claude Code, Codex) or local program prepares a series registration,
-  invoice, work document, receipt, or transport guide, it appears under **«À espera de confirmação»**
-  with the exact SOAP Body XML and SHA-256. Nothing reaches AT until you explicitly confirm it on the page.
+  invoice, work document, receipt, or transport guide via the reader token or MCP, it appears under
+  **«À espera de confirmação»** with the exact SOAP Body XML and SHA-256. No MCP tool can confirm or
+  cancel submissions — confirmation requires the approver token on the page.
+- **Security boundary:** `efaturad app` is designed for a single-user personal computer. It stops remote
+  websites (Host/Origin/Fetch-metadata/CSP/CORP guards) and stops MCP/AI tool calls from sending
+  unconfirmed writes to AT, and throttles/locks out re-entry password guesses. Like any desktop program,
+  it cannot defend against another process running as the same OS user with arbitrary code execution
+  (which could inspect process memory or talk to AT directly). If building from source, copy AI setup
+  snippets from a built binary (`go build .`) rather than `go run . app`.
 - Close the window or click **«Terminar o efaturad»** to erase credentials from memory and remove `app.json`.
 
 ### Try locally without AT credentials (`efaturad fake` + `efaturad app`)

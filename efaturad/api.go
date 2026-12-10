@@ -45,6 +45,11 @@ const maxBody = 1 << 20
 // approveMeta marks HTTP operations that require the approver's token.
 const approveMeta = "approve"
 
+const (
+	maxReentryFailures = 5
+	reentryLockout     = time.Minute
+)
+
 // Never echo caller input (values, unexpected property keys including dotted keys, or raw JSON decode errors) in validation errors.
 func init() {
 	huma.DefaultArrayNullable = false
@@ -82,20 +87,23 @@ func isJSONDecodeError(s string) bool {
 }
 
 type service struct {
-	mu          sync.RWMutex
-	client      *efatura.Client // nil in --offline or before connecting on efaturad app's page
-	user        string          // AT username active in efaturad app
-	passHash    [32]byte        // SHA-256 of active AT password in efaturad app (re-entry verification)
-	approver    string          // rotated on disconnect in efaturad app
-	appMode     bool            // true when running under efaturad app
-	env         efatura.Environment
-	reader      string
-	submissions *submissionStore
-	mux         *http.ServeMux
-	unlogged    func(*http.Request) bool
-	api         huma.API
-	mcp         *mcp.Server
-	log         *slog.Logger
+	mu                 sync.RWMutex
+	client             *efatura.Client // nil in --offline or before connecting on efaturad app's page
+	user               string          // AT username active in efaturad app
+	userHash           [32]byte        // SHA-256 of active AT username (constant-time re-entry comparison)
+	passHash           [32]byte        // SHA-256 of active AT password (constant-time re-entry comparison)
+	failedReentries    int
+	reentryLockedUntil time.Time
+	approver           string // freshly minted on every connect and rotated on every disconnect in efaturad app
+	appMode            bool   // true when running under efaturad app
+	env                efatura.Environment
+	reader             string
+	submissions        *submissionStore
+	mux                *http.ServeMux
+	unlogged           func(*http.Request) bool
+	api                huma.API
+	mcp                *mcp.Server
+	log                *slog.Logger
 }
 
 func newService(client *efatura.Client, env efatura.Environment, reader, approver string, log *slog.Logger) (*service, http.Handler) {
@@ -129,7 +137,7 @@ func newService(client *efatura.Client, env efatura.Environment, reader, approve
 		Stateless:           true,
 		MaxRequestBodyBytes: maxBody,
 	})
-	mux.Handle("/mcp", s.requireReader(validateMCPJSONBody(mcpHandler)))
+	mux.Handle("/mcp", s.requireReader(scrubMCPErrors(mcpHandler)))
 
 	return s, s.logging(mux)
 }
@@ -146,28 +154,76 @@ func (s *service) hasSession() (user string, ok bool) {
 	return s.user, s.client != nil
 }
 
-func (s *service) isAppMode() bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.appMode
-}
-
-func (s *service) connectApp(c *efatura.Client, user, password string) (token string, status int, detail string) {
+// verifyReentry checks credentials against an already-active efaturad app session atomically.
+// If efaturad is not connected (including when a disconnect raced before this call), it refuses
+// with 409 and never returns a token. Both username and password are checked in constant time and
+// return an identical 403 on mismatch so the active username cannot be enumerated. After
+// maxReentryFailures consecutive failures, re-entry locks out for reentryLockout (429).
+func (s *service) verifyReentry(user, password string) (token string, status int, detail string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	h := sha256.Sum256([]byte(password))
 	if s.client == nil {
-		s.client = c
-		s.user = user
-		s.passHash = h
-		return s.approver, http.StatusOK, ""
+		return "", http.StatusConflict, "efaturad is not connected to AT; provide AT public key to connect"
 	}
-	if s.user != user {
-		return "", http.StatusConflict, "efaturad is already connected to AT with another account"
+	now := time.Now()
+	if now.Before(s.reentryLockedUntil) {
+		return "", http.StatusTooManyRequests, "too many failed re-entry attempts; wait one minute before trying again"
 	}
-	if subtle.ConstantTimeCompare(h[:], s.passHash[:]) != 1 {
+	uh := sha256.Sum256([]byte(user))
+	ph := sha256.Sum256([]byte(password))
+	uOK := subtle.ConstantTimeCompare(uh[:], s.userHash[:])
+	pOK := subtle.ConstantTimeCompare(ph[:], s.passHash[:])
+	if (uOK & pOK) != 1 {
+		s.failedReentries++
+		if s.failedReentries >= maxReentryFailures {
+			s.reentryLockedUntil = now.Add(reentryLockout)
+			s.failedReentries = 0
+			return "", http.StatusTooManyRequests, "too many failed re-entry attempts; wait one minute before trying again"
+		}
 		return "", http.StatusForbidden, "invalid AT credentials for the active session"
 	}
+	s.failedReentries = 0
+	s.reentryLockedUntil = time.Time{}
+	return s.approver, http.StatusOK, ""
+}
+
+// activateSession installs a verified non-nil AT client on a disconnected efaturad app and always
+// mints a brand-new approver token, ensuring no token held prior to this connect can ever authorize
+// submissions under the new session. If another tab already activated a session concurrently, it
+// delegates to constant-time re-entry verification without replacing the active client.
+func (s *service) activateSession(c *efatura.Client, user, password string) (token string, status int, detail string) {
+	if c == nil {
+		return "", http.StatusConflict, "efaturad requires a verified AT client to connect"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.client != nil {
+		now := time.Now()
+		if now.Before(s.reentryLockedUntil) {
+			return "", http.StatusTooManyRequests, "too many failed re-entry attempts; wait one minute before trying again"
+		}
+		uh := sha256.Sum256([]byte(user))
+		ph := sha256.Sum256([]byte(password))
+		if (subtle.ConstantTimeCompare(uh[:], s.userHash[:]) & subtle.ConstantTimeCompare(ph[:], s.passHash[:])) != 1 {
+			s.failedReentries++
+			if s.failedReentries >= maxReentryFailures {
+				s.reentryLockedUntil = now.Add(reentryLockout)
+				s.failedReentries = 0
+				return "", http.StatusTooManyRequests, "too many failed re-entry attempts; wait one minute before trying again"
+			}
+			return "", http.StatusForbidden, "invalid AT credentials for the active session"
+		}
+		s.failedReentries = 0
+		s.reentryLockedUntil = time.Time{}
+		return s.approver, http.StatusOK, ""
+	}
+	s.client = c
+	s.user = user
+	s.userHash = sha256.Sum256([]byte(user))
+	s.passHash = sha256.Sum256([]byte(password))
+	s.failedReentries = 0
+	s.reentryLockedUntil = time.Time{}
+	s.approver = secret()
 	return s.approver, http.StatusOK, ""
 }
 
@@ -179,10 +235,33 @@ func (s *service) disconnectApp() error {
 	}
 	s.client = nil
 	s.user = ""
+	s.userHash = [32]byte{}
 	s.passHash = [32]byte{}
+	s.failedReentries = 0
+	s.reentryLockedUntil = time.Time{}
 	s.approver = secret()
 	s.submissions.clearAllNonSending()
 	return nil
+}
+
+// addPrepared atomically verifies connection state (in appMode), computes the active environment label,
+// and stores the prepared submission while holding s.mu.RLock so disconnectApp can never leave an
+// orphaned preview behind or stamp a preview with "offline".
+func (s *service) addPrepared(svc, op string, xmlBody []byte, send sendXMLFunc) (Submission, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.appMode && s.client == nil {
+		return Submission{}, huma.Error409Conflict("efaturad is not connected to AT yet: a person sets AT credentials on efaturad's page")
+	}
+	env := "offline"
+	if s.client != nil {
+		if s.env == "" {
+			env = string(efatura.EnvTest)
+		} else {
+			env = string(s.env)
+		}
+	}
+	return s.submissions.add(svc, op, env, xmlBody, send)
 }
 
 // beginConfirm atomically verifies an active AT client and transitions submission id to "sending"
@@ -203,9 +282,16 @@ func (s *service) beginConfirm(id string) (*efatura.Client, *submissionEntry, er
 	return s.client, e, nil
 }
 
-func validateMCPJSONBody(next http.Handler) http.Handler {
+// scrubMCPErrors enforces maxBody on POST /mcp and scrubs any MCP SDK error message on the way out
+// without delaying streaming SSE responses (e.g. subscriptions/listen) or breaking JSON-RPC 4xx
+// protocol negotiation (e.g. -32022 supported protocol versions).
+func scrubMCPErrors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.Body != nil {
+		if r.Method != http.MethodPost {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.Body != nil {
 			raw, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 			if err != nil {
 				http.Error(w, "invalid request body", http.StatusBadRequest)
@@ -215,82 +301,255 @@ func validateMCPJSONBody(next http.Handler) http.Handler {
 				http.Error(w, "request body exceeds maximum allowed size", http.StatusRequestEntityTooLarge)
 				return
 			}
-			if !validMCPPayload(raw) {
+			if !json.Valid(raw) {
 				http.Error(w, "invalid JSON-RPC request", http.StatusBadRequest)
 				return
 			}
 			r.Body = io.NopCloser(bytes.NewReader(raw))
 		}
-		next.ServeHTTP(w, r)
+		sw := &mcpScrubWriter{dst: w, header: make(http.Header), status: http.StatusOK}
+		next.ServeHTTP(sw, r)
+		sw.finish()
 	})
 }
 
-func validMCPPayload(raw []byte) bool {
-	if !json.Valid(raw) {
-		return false
-	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return false
-	}
-	if trimmed[0] == '[' {
-		var msgs []json.RawMessage
-		if err := json.Unmarshal(trimmed, &msgs); err != nil || len(msgs) == 0 {
-			return false
-		}
-		for _, m := range msgs {
-			if !validMCPMessage(m) {
-				return false
-			}
-		}
-		return true
-	}
-	return validMCPMessage(trimmed)
+type mcpScrubWriter struct {
+	dst          http.ResponseWriter
+	header       http.Header
+	status       int
+	wroteHeader  bool
+	streamingSSE bool
+	lineBuf      bytes.Buffer
+	buf          bytes.Buffer
 }
 
-func validMCPMessage(msg []byte) bool {
-	trimmed := bytes.TrimSpace(msg)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return false
+func (sw *mcpScrubWriter) Header() http.Header {
+	if sw.streamingSSE {
+		return sw.dst.Header()
 	}
-	var env struct {
-		Method json.RawMessage `json:"method"`
-		Params json.RawMessage `json:"params"`
-	}
-	if err := json.Unmarshal(trimmed, &env); err != nil {
-		return false
-	}
-	if len(env.Method) == 0 {
-		return true
-	}
-	var method string
-	if err := json.Unmarshal(env.Method, &method); err != nil {
-		return false
-	}
-	if method == "tools/call" {
-		pTrim := bytes.TrimSpace(env.Params)
-		if len(pTrim) == 0 || pTrim[0] != '{' {
-			return false
+	return sw.header
+}
+
+func (sw *mcpScrubWriter) copyHeadersToDst() {
+	for k, vv := range sw.header {
+		if strings.EqualFold(k, "Content-Length") {
+			continue
 		}
-		var p struct {
-			Name      json.RawMessage `json:"name"`
-			Arguments json.RawMessage `json:"arguments"`
+		sw.dst.Header()[k] = append([]string(nil), vv...)
+	}
+}
+
+func (sw *mcpScrubWriter) WriteHeader(code int) {
+	if sw.wroteHeader {
+		return
+	}
+	sw.wroteHeader = true
+	sw.status = code
+	ct := strings.ToLower(sw.header.Get("Content-Type"))
+	if code < 400 && strings.Contains(ct, "text/event-stream") {
+		sw.streamingSSE = true
+		sw.copyHeadersToDst()
+		sw.dst.WriteHeader(code)
+	}
+}
+
+func (sw *mcpScrubWriter) Write(p []byte) (int, error) {
+	if !sw.wroteHeader {
+		sw.WriteHeader(http.StatusOK)
+	}
+	if !sw.streamingSSE {
+		return sw.buf.Write(p)
+	}
+	_, _ = sw.lineBuf.Write(p)
+	for {
+		idx := bytes.IndexByte(sw.lineBuf.Bytes(), '\n')
+		if idx < 0 {
+			break
 		}
-		if err := json.Unmarshal(pTrim, &p); err != nil {
-			return false
+		line := append([]byte(nil), sw.lineBuf.Next(idx+1)...)
+		if _, err := sw.dst.Write(scrubSSELine(line)); err != nil {
+			return 0, err
 		}
-		var name string
-		if len(p.Name) == 0 || json.Unmarshal(p.Name, &name) != nil || name == "" {
-			return false
+	}
+	return len(p), nil
+}
+
+func (sw *mcpScrubWriter) Flush() {
+	if sw.streamingSSE {
+		if f, ok := sw.dst.(http.Flusher); ok {
+			f.Flush()
 		}
-		if len(p.Arguments) > 0 {
-			aTrim := bytes.TrimSpace(p.Arguments)
-			if string(aTrim) != "null" && (len(aTrim) == 0 || aTrim[0] != '{') {
-				return false
+	}
+}
+
+func (sw *mcpScrubWriter) finish() {
+	if sw.streamingSSE {
+		if sw.lineBuf.Len() > 0 {
+			_, _ = sw.dst.Write(scrubSSELine(sw.lineBuf.Bytes()))
+			sw.lineBuf.Reset()
+		}
+		if f, ok := sw.dst.(http.Flusher); ok {
+			f.Flush()
+		}
+		return
+	}
+	sw.copyHeadersToDst()
+	body := sw.buf.Bytes()
+	ct := strings.ToLower(sw.header.Get("Content-Type"))
+	if strings.Contains(ct, "application/json") {
+		if sw.status >= 400 {
+			if scrubbed, ok := scrubJSONRPCBytes(body); ok {
+				sw.dst.WriteHeader(sw.status)
+				_, _ = sw.dst.Write(scrubbed)
+				return
+			}
+			sw.dst.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			sw.dst.Header().Set("X-Content-Type-Options", "nosniff")
+			sw.dst.WriteHeader(sw.status)
+			_, _ = io.WriteString(sw.dst, safeMCPHTTPStatus(sw.status)+"\n")
+			return
+		}
+		if bytes.Contains(body, []byte(`"error"`)) {
+			if scrubbed, ok := scrubJSONRPCBytes(body); ok {
+				body = scrubbed
+			}
+		}
+		sw.dst.WriteHeader(sw.status)
+		_, _ = sw.dst.Write(body)
+		return
+	}
+	if sw.status >= 400 {
+		sw.dst.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		sw.dst.Header().Set("X-Content-Type-Options", "nosniff")
+		sw.dst.WriteHeader(sw.status)
+		_, _ = io.WriteString(sw.dst, safeMCPHTTPStatus(sw.status)+"\n")
+		return
+	}
+	sw.dst.WriteHeader(sw.status)
+	_, _ = sw.dst.Write(body)
+}
+
+func safeMCPHTTPStatus(code int) string {
+	switch code {
+	case http.StatusBadRequest:
+		return "invalid JSON-RPC request"
+	case http.StatusMethodNotAllowed:
+		return "method not allowed"
+	case http.StatusRequestEntityTooLarge:
+		return "request body exceeds maximum allowed size"
+	case http.StatusUnsupportedMediaType:
+		return "unsupported media type"
+	case http.StatusNotAcceptable:
+		return "not acceptable"
+	default:
+		if s := http.StatusText(code); s != "" {
+			return strings.ToLower(s)
+		}
+		return "request error"
+	}
+}
+
+func safeJSONRPCMessage(code int64) string {
+	switch code {
+	case -32700:
+		return "parse error"
+	case -32600:
+		return "invalid request"
+	case -32601:
+		return "method not found"
+	case -32602:
+		return "invalid params"
+	case -32603:
+		return "internal error"
+	case -32022:
+		return "unsupported protocol version"
+	default:
+		return "JSON-RPC error"
+	}
+}
+
+func scrubJSONRPCBytes(raw []byte) ([]byte, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return raw, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return raw, false
+	}
+	if !scrubJSONRPCValue(v) {
+		return raw, false
+	}
+	out, err := json.Marshal(v)
+	if err != nil {
+		return raw, false
+	}
+	return out, true
+}
+
+func scrubJSONRPCValue(v any) bool {
+	changed := false
+	switch x := v.(type) {
+	case map[string]any:
+		if errObj, ok := x["error"].(map[string]any); ok {
+			var code int64
+			if num, ok := errObj["code"].(json.Number); ok {
+				code, _ = num.Int64()
+			}
+			errObj["message"] = safeJSONRPCMessage(code)
+			if code == -32022 {
+				if data, ok := errObj["data"].(map[string]any); ok {
+					if sup, ok := data["supported"]; ok {
+						errObj["data"] = map[string]any{"supported": sup}
+					} else {
+						delete(errObj, "data")
+					}
+				} else {
+					delete(errObj, "data")
+				}
+			} else {
+				delete(errObj, "data")
+			}
+			changed = true
+		}
+	case []any:
+		for _, item := range x {
+			if scrubJSONRPCValue(item) {
+				changed = true
 			}
 		}
 	}
-	return true
+	return changed
+}
+
+func scrubSSELine(line []byte) []byte {
+	hasLF := bytes.HasSuffix(line, []byte("\n"))
+	body := bytes.TrimSuffix(line, []byte("\n"))
+	hasCR := bytes.HasSuffix(body, []byte("\r"))
+	body = bytes.TrimSuffix(body, []byte("\r"))
+	if !bytes.HasPrefix(body, []byte("data:")) {
+		return line
+	}
+	payload := bytes.TrimSpace(body[len("data:"):])
+	if !bytes.Contains(payload, []byte(`"error"`)) {
+		return line
+	}
+	scrubbed, ok := scrubJSONRPCBytes(payload)
+	if !ok {
+		return line
+	}
+	out := make([]byte, 0, len(scrubbed)+8)
+	out = append(out, "data: "...)
+	out = append(out, scrubbed...)
+	if hasCR {
+		out = append(out, '\r')
+	}
+	if hasLF {
+		out = append(out, '\n')
+	}
+	return out
 }
 
 func (s *service) authMiddleware(ctx huma.Context, next func(huma.Context)) {

@@ -246,33 +246,16 @@ func (st *submissionStore) finish(id string, res sendResult, err error) Submissi
 	return e.Submission
 }
 
-func (s *service) envLabel() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.client == nil {
-		return "offline"
-	}
-	if s.env == "" {
-		return string(efatura.EnvTest)
-	}
-	return string(s.env)
-}
-
 type submissionOut struct {
 	Body Submission
 }
 
 func (s *service) prepare(svc, op string, marshal func() ([]byte, error), send sendXMLFunc) (*submissionOut, error) {
-	if s.isAppMode() {
-		if _, err := s.requireATClient(); err != nil {
-			return nil, err
-		}
-	}
 	xmlBody, err := marshal()
 	if err != nil {
 		return nil, err
 	}
-	sub, err := s.submissions.add(svc, op, s.envLabel(), xmlBody, send)
+	sub, err := s.addPrepared(svc, op, xmlBody, send)
 	if err != nil {
 		return nil, err
 	}
@@ -564,7 +547,7 @@ func (s *service) registerSubmissions() {
 		Completed bool `query:"completed" doc:"When true (and all is false), clears only completed (sent and failed) entries, preserving pending previews."`
 	}
 	add(s, huma.Operation{
-		OperationID: "clear-pending-submissions",
+		OperationID: "clear-submissions",
 		Method:      http.MethodDelete,
 		Path:        "/v1/submissions",
 		Tags:        subTags,

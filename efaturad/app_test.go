@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -55,6 +56,7 @@ func testEfaturadApp(t *testing.T) (*app, *fake.Server, string, *bytes.Buffer, c
 		transportURL: tURL,
 		targetLabel:  atSrv.URL,
 		customTarget: true,
+		reentryDelay: 10 * time.Millisecond, // fast in tests while exercising the penalty path
 		log:          logger,
 		quit:         quit,
 		ending:       ctx.Done(),
@@ -184,7 +186,7 @@ func TestAppLocalCSRFAndHostGuards(t *testing.T) {
 }
 
 func TestAppConnectConfirmClearDisconnectAndQuit(t *testing.T) {
-	_, f, base, logBuf, ctx := testEfaturadApp(t)
+	a, f, base, logBuf, ctx := testEfaturadApp(t)
 
 	postConnect := func(payload any) (*http.Response, []byte) {
 		b, _ := json.Marshal(payload)
@@ -200,7 +202,8 @@ func TestAppConnectConfirmClearDisconnectAndQuit(t *testing.T) {
 		return resp, body
 	}
 
-	// 1. Before connecting: state says connected=false, never leaks tokens, and preparing is refused (409).
+	// 1. Before connecting: state says connected=false, never leaks tokens, preparing is refused (409),
+	//    and verifyReentry / activateSession(nil) / skipProbe are all refused.
 	stResp, err := http.Get(base + "/app/state?n=nonce1")
 	if err != nil {
 		t.Fatal(err)
@@ -212,6 +215,24 @@ func TestAppConnectConfirmClearDisconnectAndQuit(t *testing.T) {
 	}
 	if !strings.Contains(string(stBody), `"connected":false`) {
 		t.Fatalf("expected connected=false before connect, got %s", stBody)
+	}
+
+	// Deterministic B1 regression: re-entry or activateSession(nil) on disconnected service MUST NEVER return a token.
+	if tok, status, _ := a.s.verifyReentry(appATUser, appATPass); status != http.StatusConflict || tok != "" {
+		t.Fatalf("verifyReentry on disconnected service = (%d, %q), want (409, \"\")", status, tok)
+	}
+	if tok, status, _ := a.s.activateSession(nil, appATUser, appATPass); status != http.StatusConflict || tok != "" {
+		t.Fatalf("activateSession(nil) = (%d, %q), want (409, \"\")", status, tok)
+	}
+	// S2 regression: untrusted skipProbe JSON field is rejected (400).
+	resp, _ := postConnect(map[string]any{
+		"user":           appATUser,
+		"password":       appWrongPass,
+		"atPublicKeyPEM": string(f.CertPEM),
+		"skipProbe":      true,
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("untrusted skipProbe field = %d, want 400", resp.StatusCode)
 	}
 
 	regPayload := map[string]any{
@@ -242,7 +263,7 @@ func TestAppConnectConfirmClearDisconnectAndQuit(t *testing.T) {
 		t.Fatal("wrong AT password leaked into response or log")
 	}
 
-	// 3. Valid credentials with DER binary cert via atPublicKeyBase64 connect cleanly and return approver token.
+	// 3. Valid credentials with DER binary cert via atPublicKeyBase64 connect cleanly and mint a FRESH approver token.
 	blk, _ := pem.Decode(f.CertPEM)
 	if blk == nil {
 		t.Fatal("failed to decode fake cert PEM")
@@ -255,30 +276,30 @@ func TestAppConnectConfirmClearDisconnectAndQuit(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("valid connect = %d %s, want 200", resp.StatusCode, body)
 	}
-	if resp.Header.Get("Cache-Control") != "no-store" {
-		t.Errorf("connect Cache-Control = %q, want no-store", resp.Header.Get("Cache-Control"))
+	if resp.Header.Get("Cache-Control") != "no-store" || resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Errorf("connect headers missing: cc=%q nosniff=%q", resp.Header.Get("Cache-Control"), resp.Header.Get("X-Content-Type-Options"))
 	}
 	var connOut struct{ Token string }
 	_ = json.Unmarshal(body, &connOut)
-	if connOut.Token != testApprover {
-		t.Fatalf("connect token mismatch")
+	if connOut.Token == "" || connOut.Token == testApprover || connOut.Token == testReader {
+		t.Fatalf("fresh connect must mint a brand-new approver token distinct from pre-connect token")
 	}
+	approver1 := connOut.Token
 
-	// 4. Re-entry checks while connected: different user -> 409, wrong password -> 403, matching -> 200.
-	resp, _ = postConnect(map[string]any{"user": "501442600/1", "password": appATPass})
-	if resp.StatusCode != http.StatusConflict {
-		t.Errorf("re-entry with other user = %d, want 409", resp.StatusCode)
-	}
-	resp, _ = postConnect(map[string]any{"user": appATUser, "password": appWrongPass})
-	if resp.StatusCode != http.StatusForbidden {
-		t.Errorf("re-entry with wrong password = %d, want 403", resp.StatusCode)
+	// 4. S1 regression: re-entry mismatch returns identical 403 for wrong user AND wrong password (no username enumeration),
+	//    and matching credentials succeed and reset failure counter.
+	respOther, bodyOther := postConnect(map[string]any{"user": "501442600/1", "password": appATPass})
+	respBadPW, bodyBadPW := postConnect(map[string]any{"user": appATUser, "password": appWrongPass})
+	if respOther.StatusCode != http.StatusForbidden || respBadPW.StatusCode != http.StatusForbidden || string(bodyOther) != string(bodyBadPW) {
+		t.Errorf("re-entry mismatch must not enumerate username: other=(%d %s) badpw=(%d %s)",
+			respOther.StatusCode, bodyOther, respBadPW.StatusCode, bodyBadPW)
 	}
 	resp, body = postConnect(map[string]any{"user": appATUser, "password": appATPass})
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), testApprover) {
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), approver1) {
 		t.Errorf("re-entry with matching credentials = %d %s, want 200", resp.StatusCode, body)
 	}
 
-	// 5. Reader prepares two submissions -> human inspects XML + confirms first -> completed clear keeps second pending!
+	// 5. Reader prepares two submissions -> human inspects XML + confirms first -> ?completed=true keeps second pending.
 	resp, body = doJSON(t, http.MethodPost, base+"/v1/submissions/series/register", testReader, regPayload)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("prepare 1 = %d %s", resp.StatusCode, body)
@@ -303,19 +324,23 @@ func TestAppConnectConfirmClearDisconnectAndQuit(t *testing.T) {
 	var sub2 Submission
 	_ = json.Unmarshal(body, &sub2)
 
-	// GET /v1/app requires approver token (reader gets 401).
+	// GET /v1/app requires approver token (reader gets 401; pre-connect token gets 401).
 	resp, _ = doJSON(t, http.MethodGet, base+"/v1/app", testReader, nil)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("GET /v1/app with reader = %d, want 401", resp.StatusCode)
 	}
-	resp, body = doJSON(t, http.MethodGet, base+"/v1/app", testApprover, nil)
+	resp, _ = doJSON(t, http.MethodGet, base+"/v1/app", testApprover, nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("GET /v1/app with stale pre-connect token = %d, want 401", resp.StatusCode)
+	}
+	resp, body = doJSON(t, http.MethodGet, base+"/v1/app", approver1, nil)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), sub1.ID) {
 		t.Fatalf("GET /v1/app with approver = %d %s", resp.StatusCode, body)
 	}
 
 	// XML preview sets Cache-Control: no-store.
 	xmlReq, _ := http.NewRequest(http.MethodGet, base+sub1.XMLURL, nil)
-	xmlReq.Header.Set("Authorization", "Bearer "+testApprover)
+	xmlReq.Header.Set("Authorization", "Bearer "+approver1)
 	xmlResp, err := http.DefaultClient.Do(xmlReq)
 	if err != nil {
 		t.Fatal(err)
@@ -327,13 +352,13 @@ func TestAppConnectConfirmClearDisconnectAndQuit(t *testing.T) {
 	}
 
 	// Confirm sub1 -> FAKE0001 returned.
-	resp, body = doJSON(t, http.MethodPost, base+sub1.ConfirmURL, testApprover, nil)
+	resp, body = doJSON(t, http.MethodPost, base+sub1.ConfirmURL, approver1, nil)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "FAKE0001") {
 		t.Fatalf("confirm sub1 = %d %s", resp.StatusCode, body)
 	}
 
 	// DELETE /v1/submissions?completed=true clears sub1 (sent) while keeping sub2 (pending).
-	resp, body = doJSON(t, http.MethodDelete, base+"/v1/submissions?completed=true", testApprover, nil)
+	resp, body = doJSON(t, http.MethodDelete, base+"/v1/submissions?completed=true", approver1, nil)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"deleted":1`) {
 		t.Fatalf("clear completed = %d %s", resp.StatusCode, body)
 	}
@@ -347,17 +372,33 @@ func TestAppConnectConfirmClearDisconnectAndQuit(t *testing.T) {
 	}
 
 	// DELETE /v1/submissions?all=true clears remaining pending sub2 too.
-	resp, body = doJSON(t, http.MethodDelete, base+"/v1/submissions?all=true", testApprover, nil)
+	resp, body = doJSON(t, http.MethodDelete, base+"/v1/submissions?all=true", approver1, nil)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"deleted":1`) {
 		t.Fatalf("clear all = %d %s", resp.StatusCode, body)
 	}
 
-	// 6. Disconnect rotates approver token and clears session.
-	resp, _ = doJSON(t, http.MethodPost, base+"/v1/app/disconnect", testApprover, nil)
+	// 6. S1 lockout test: 5 consecutive failed re-entries trigger 429 lockout (even for the right password).
+	for i := 0; i < maxReentryFailures-1; i++ {
+		rFail, _ := postConnect(map[string]any{"user": appATUser, "password": appWrongPass})
+		if rFail.StatusCode != http.StatusForbidden {
+			t.Fatalf("failure %d = %d, want 403", i+1, rFail.StatusCode)
+		}
+	}
+	rLock, _ := postConnect(map[string]any{"user": appATUser, "password": appWrongPass})
+	if rLock.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("5th consecutive failure = %d, want 429", rLock.StatusCode)
+	}
+	rDuringLock, _ := postConnect(map[string]any{"user": appATUser, "password": appATPass})
+	if rDuringLock.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("re-entry during lockout = %d, want 429", rDuringLock.StatusCode)
+	}
+
+	// 7. Disconnect rotates approver token and clears session + lockout.
+	resp, _ = doJSON(t, http.MethodPost, base+"/v1/app/disconnect", approver1, nil)
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("disconnect = %d, want 204", resp.StatusCode)
 	}
-	resp, _ = doJSON(t, http.MethodGet, base+"/v1/app", testApprover, nil)
+	resp, _ = doJSON(t, http.MethodGet, base+"/v1/app", approver1, nil)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("old approver token after disconnect = %d, want 401", resp.StatusCode)
 	}
@@ -373,8 +414,8 @@ func TestAppConnectConfirmClearDisconnectAndQuit(t *testing.T) {
 	}
 	var conn2 struct{ Token string }
 	_ = json.Unmarshal(body, &conn2)
-	if conn2.Token == "" || conn2.Token == testApprover {
-		t.Fatalf("expected fresh rotated approver token after disconnect")
+	if conn2.Token == "" || conn2.Token == approver1 || conn2.Token == testApprover {
+		t.Fatalf("expected fresh rotated approver token after disconnect + reconnect")
 	}
 	resp, _ = doJSON(t, http.MethodPost, base+"/v1/app/quit", conn2.Token, nil)
 	if resp.StatusCode != http.StatusNoContent {
@@ -386,10 +427,134 @@ func TestAppConnectConfirmClearDisconnectAndQuit(t *testing.T) {
 		t.Fatal("POST /v1/app/quit did not cancel context")
 	}
 
-	// Ensure real password never entered any log line.
 	if strings.Contains(logBuf.String(), appATPass) {
 		t.Fatal("AT password leaked into logs")
 	}
+}
+
+// Regression test for B1 (re-entry vs disconnect race), S3 (prepare vs disconnect race),
+// and MCP SDK error scrubbing.
+func TestAppSecurityRacesAndMCPScrubbing(t *testing.T) {
+	a, f, base, _, _ := testEfaturadApp(t)
+	a.reentryDelay = 0
+
+	// 1. S3 regression: concurrent prepare and disconnect must NEVER leave a surviving or "offline" preview after disconnect.
+	pubKey, err := efatura.ParseATPublicKey(f.CertPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli, err := efatura.NewClient(efatura.Config{
+		Environment: efatura.EnvProd,
+		SeriesURL:   a.seriesURL,
+		FatcoreURL:  a.fatcoreURL,
+		Username:    appATUser,
+		Password:    appATPass,
+		ATPublicKey: pubKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.s.env = efatura.EnvProd
+
+	for round := 0; round < 50; round++ {
+		tok, st, _ := a.s.activateSession(cli, appATUser, appATPass)
+		if st != http.StatusOK || tok == "" {
+			t.Fatalf("round %d activate failed: %d", round, st)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = a.s.addPrepared("SeriesWS", "registarSerie", []byte("<x/>"), sendSeries("registarSerie"))
+		}()
+		go func() {
+			defer wg.Done()
+			_ = a.s.disconnectApp()
+		}()
+		wg.Wait()
+		// After disconnectApp completes, zero submissions may remain.
+		if rem := a.s.submissions.list(); len(rem) != 0 {
+			t.Fatalf("round %d: preview survived disconnect: %+v", round, rem)
+		}
+	}
+
+	// 2. B1 regression: race disconnectApp vs verifyReentry; no re-entry token may EVER remain valid
+	//    after a subsequent fresh activateSession!
+	for round := 0; round < 100; round++ {
+		_, st, _ := a.s.activateSession(cli, appATUser, appATPass)
+		if st != http.StatusOK {
+			t.Fatalf("round %d activate: %d", round, st)
+		}
+		var captured string
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			tok, code, _ := a.s.verifyReentry(appATUser, appATPass)
+			if code == http.StatusOK {
+				captured = tok
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			_ = a.s.disconnectApp()
+		}()
+		wg.Wait()
+		// Now the human connects fresh.
+		humanTok, code, _ := a.s.activateSession(cli, appATUser, appATPass)
+		if code != http.StatusOK || humanTok == "" {
+			t.Fatalf("round %d human activate: %d", round, code)
+		}
+		if captured != "" && captured == humanTok {
+			t.Fatalf("round %d: pre-disconnect re-entry token matched post-connect human token!", round)
+		}
+		_ = a.s.disconnectApp()
+	}
+
+	// 3. scrubMCPErrors blocks all MCP SDK error echoes (duplicate Method, _meta, initialize, malformed JSON).
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"malformed JSON", `{"jsonrpc":"2.0", NIF-509876543`},
+		{"duplicate case-folded Method", `{"jsonrpc":"2.0","id":9007199254740993,"method":"tools/call","Method":"ping","params":{"name":5,"arguments":{"nif":"509876543"}}}`},
+		{"bad _meta", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"efatura_validate_nif","_meta":5,"arguments":{"nif":"509876543"}}}`},
+		{"string initialize params", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":"NIF-509876543"}`},
+	} {
+		req, _ := http.NewRequest(http.MethodPost, base+"/mcp", strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Authorization", "Bearer "+testReader)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode < 400 && !bytes.Contains(b, []byte(`"error"`)) {
+			t.Errorf("%s expected HTTP 4xx or JSON-RPC error, got HTTP %d: %s", tc.name, resp.StatusCode, b)
+		}
+		if tc.name == "duplicate case-folded Method" && !bytes.Contains(b, []byte(`9007199254740993`)) {
+			t.Errorf("64-bit JSON-RPC id was rounded: %s", b)
+		}
+		if strings.Contains(string(b), "509876543") {
+			t.Errorf("%s leaked PII in MCP response (HTTP %d): %s", tc.name, resp.StatusCode, b)
+		}
+	}
+
+	// Verify SSE streaming (subscriptions/listen) flushes immediately without hanging.
+	listenCtx, listenCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer listenCancel()
+	listenReq, _ := http.NewRequestWithContext(listenCtx, http.MethodPost, base+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":7,"method":"subscriptions/listen"}`))
+	listenReq.Header.Set("Content-Type", "application/json")
+	listenReq.Header.Set("Accept", "application/json, text/event-stream")
+	listenReq.Header.Set("Authorization", "Bearer "+testReader)
+	listenResp, err := http.DefaultClient.Do(listenReq)
+	if err != nil {
+		t.Fatalf("subscriptions/listen hung or failed: %v", err)
+	}
+	listenCancel()
+	listenResp.Body.Close()
 }
 
 func TestAppNoteLifecycleProofOfLifeAndMCPDiscovery(t *testing.T) {
@@ -433,13 +598,21 @@ func TestAppNoteLifecycleProofOfLifeAndMCPDiscovery(t *testing.T) {
 		}
 	}
 
-	// Second efaturad app detects running instance via HMAC proof-of-life.
+	// Second efaturad app with SAME env detects running instance via HMAC proof-of-life.
 	var out2 bytes.Buffer
 	if err := runApp(context.Background(), slog.New(slog.DiscardHandler), []string{"--addr", "127.0.0.1:0", "--no-browser"}, &out2); err != nil {
 		t.Fatalf("second runApp: %v", err)
 	}
 	if !strings.Contains(out2.String(), "já estava aberto") {
 		t.Errorf("second runApp output = %q, want 'já estava aberto'", out2.String())
+	}
+
+	// N2 regression: second efaturad app with DIFFERENT --env or --at refuses instead of silently opening mismatched target!
+	if err := runApp(context.Background(), slog.New(slog.DiscardHandler), []string{"--env", "prod", "--no-browser"}, io.Discard); err == nil {
+		t.Fatal("second runApp with --env prod silently attached to running --env test instance")
+	}
+	if err := runApp(context.Background(), slog.New(slog.DiscardHandler), []string{"--at", "http://127.0.0.1:8081", "--no-browser"}, io.Discard); err == nil {
+		t.Fatal("second runApp with --at silently attached to running --env test instance")
 	}
 
 	// Zero-config MCP relay via fromNote works across app restart.

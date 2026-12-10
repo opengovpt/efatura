@@ -17,7 +17,9 @@ import (
 
 // stdio serves, on stdin and stdout, the MCP tools of a running efaturad, for AI clients
 // that spawn MCP servers as local programs. Given neither EFATURAD_TOKEN nor --url, it finds
-// efaturad app running on this computer via ~/.config/efaturad/app.json.
+// efaturad app running on this computer via the app.json note in os.UserConfigDir()
+// (e.g. ~/.config/efaturad/app.json on Linux, ~/Library/Application Support/efaturad/app.json on macOS,
+// %AppData%\efaturad\app.json on Windows).
 func stdio(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
 	address := fs.String("url", "http://127.0.0.1:8080/mcp", "the running efaturad's MCP address")
@@ -190,10 +192,16 @@ type toEfaturad struct {
 func (t toEfaturad) RoundTrip(r *http.Request) (*http.Response, error) {
 	n, err := t.find(r.Context())
 	if err != nil {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
 		return nil, err
 	}
 	u, err := url.Parse(n.URL)
 	if err != nil {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
 		return nil, err
 	}
 	r = r.Clone(r.Context())

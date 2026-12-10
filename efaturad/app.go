@@ -46,6 +46,8 @@ type app struct {
 	transportURL string
 	targetLabel  string
 	customTarget bool
+	noProbe      bool
+	reentryDelay time.Duration
 	log          *slog.Logger
 	quit         context.CancelFunc
 	ending       <-chan struct{}
@@ -62,6 +64,7 @@ func runApp(ctx context.Context, log *slog.Logger, args []string, out io.Writer)
 	seriesURL := fs.String("series-url", "", "override AT SeriesWS endpoint URL")
 	fatcoreURL := fs.String("fatcore-url", "", "override AT fatcorews endpoint URL")
 	transportURL := fs.String("transport-url", "", "override AT DocumentosTransporte endpoint URL")
+	noProbe := fs.Bool("no-probe", false, "skip the initial SeriesWS read-only credential check (use only for WFA/WDT-only sub-users without WSE permission)")
 	noBrowser := fs.Bool("no-browser", false, "do not open the page: print its address only")
 	_ = fs.Parse(args)
 	if fs.NArg() > 0 {
@@ -81,6 +84,18 @@ func runApp(ctx context.Context, log *slog.Logger, args []string, out io.Writer)
 				return fmt.Errorf("AT endpoint URL %q: %w", u, err)
 			}
 		}
+	}
+
+	custom := sURL != "" || fURL != "" || tURL != ""
+	target := string(env)
+	if *atBase != "" {
+		target = *atBase
+	} else if sURL != "" {
+		target = sURL
+	} else if fURL != "" {
+		target = fURL
+	} else if tURL != "" {
+		target = tURL
 	}
 
 	// efaturad app reads no AT account and no token from the environment; the browser it opens inherits none.
@@ -103,7 +118,11 @@ func runApp(ctx context.Context, log *slog.Logger, args []string, out io.Writer)
 	}
 
 	if n, err := readNote(); err == nil {
-		if page, ok := running(ctx, n); ok {
+		if page, st, ok := runningState(ctx, n); ok {
+			if st.Env != string(env) || st.Target != target || st.CustomTarget != custom {
+				return fmt.Errorf("efaturad app is already running for %s (%s) at %s; stop it before starting one for %s (%s)",
+					st.Env, st.Target, page, env, target)
+			}
 			show("já estava aberto", page)
 			return nil
 		}
@@ -114,18 +133,6 @@ func runApp(ctx context.Context, log *slog.Logger, args []string, out io.Writer)
 	s, h := newService(nil, env, secret(), secret(), log)
 	s.appMode = true
 
-	custom := sURL != "" || fURL != "" || tURL != ""
-	target := string(env)
-	if *atBase != "" {
-		target = *atBase
-	} else if sURL != "" {
-		target = sURL
-	} else if fURL != "" {
-		target = fURL
-	} else if tURL != "" {
-		target = tURL
-	}
-
 	a := &app{
 		s:            s,
 		env:          env,
@@ -134,6 +141,8 @@ func runApp(ctx context.Context, log *slog.Logger, args []string, out io.Writer)
 		transportURL: tURL,
 		targetLabel:  target,
 		customTarget: custom,
+		noProbe:      *noProbe,
+		reentryDelay: 500 * time.Millisecond,
 		log:          log,
 		quit:         quit,
 		ending:       ctx.Done(),
@@ -242,6 +251,9 @@ type (
 
 func (a *app) routes() {
 	a.trying = make(chan struct{}, 1)
+	if a.reentryDelay == 0 {
+		a.reentryDelay = 500 * time.Millisecond
+	}
 	file := func(pattern, name, contentType string) {
 		b, err := pageFiles.ReadFile("page/" + name)
 		if err != nil {
@@ -318,10 +330,24 @@ func (a *app) routes() {
 
 func answer(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (a *app) waitPenalty(ctx context.Context) {
+	if a.reentryDelay <= 0 {
+		return
+	}
+	t := time.NewTimer(a.reentryDelay)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+	case <-a.ending:
+	}
 }
 
 func (a *app) connect(w http.ResponseWriter, r *http.Request) {
@@ -345,7 +371,6 @@ func (a *app) connect(w http.ResponseWriter, r *http.Request) {
 		ATPublicKeyBase64 string `json:"atPublicKeyBase64,omitempty"`
 		ClientCertPEM     string `json:"clientCertPEM,omitempty"`
 		ClientKeyPEM      string `json:"clientKeyPEM,omitempty"`
-		SkipProbe         bool   `json:"skipProbe,omitempty"`
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
 	dec.DisallowUnknownFields()
@@ -372,14 +397,19 @@ func (a *app) connect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// If efaturad is already connected, unlock this browser tab only if the user & password match the active session.
-	if _, already := a.s.hasSession(); already {
-		tok, status, detail := a.s.connectApp(nil, in.User, in.Password)
-		if status != http.StatusOK {
-			answer(w, status, refusal{Detail: detail})
+	// Re-entry path: if no AT public key was supplied (or efaturad is already connected), verify against
+	// the active session atomically. verifyReentry never returns a token if disconnected in between.
+	hasKeyInput := strings.TrimSpace(in.ATPublicKeyPEM) != "" || strings.TrimSpace(in.ATPublicKeyBase64) != ""
+	if _, already := a.s.hasSession(); already || !hasKeyInput {
+		tok, status, detail := a.s.verifyReentry(in.User, in.Password)
+		if status == http.StatusOK {
+			answer(w, http.StatusOK, map[string]string{"token": tok})
 			return
 		}
-		answer(w, http.StatusOK, map[string]string{"token": tok})
+		if status == http.StatusForbidden {
+			a.waitPenalty(r.Context())
+		}
+		answer(w, status, refusal{Detail: detail})
 		return
 	}
 
@@ -433,7 +463,7 @@ func (a *app) connect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !in.SkipProbe {
+	if !a.noProbe {
 		probeCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		if _, err := client.QuerySeries(probeCtx, efatura.QuerySeriesRequest{Series: "VERIFY"}); err != nil {
@@ -451,8 +481,11 @@ func (a *app) connect(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	tok, status, detail := a.s.connectApp(client, in.User, in.Password)
+	tok, status, detail := a.s.activateSession(client, in.User, in.Password)
 	if status != http.StatusOK {
+		if status == http.StatusForbidden {
+			a.waitPenalty(r.Context())
+		}
 		answer(w, status, refusal{Detail: detail})
 		return
 	}
@@ -541,25 +574,29 @@ var noteHTTPClient = &http.Client{
 }
 
 func running(ctx context.Context, n note) (page string, ok bool) {
+	page, _, ok = runningState(ctx, n)
+	return page, ok
+}
+
+func runningState(ctx context.Context, n note) (page string, st openState, ok bool) {
 	base := strings.TrimSuffix(n.URL, "/mcp")
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	number := secret()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/app/state?n="+number, nil)
 	if err != nil {
-		return "", false
+		return "", openState{}, false
 	}
 	resp, err := noteHTTPClient.Do(req)
 	if err != nil {
-		return "", false
+		return "", openState{}, false
 	}
 	defer resp.Body.Close()
-	var st openState
 	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 8<<10)).Decode(&st) != nil ||
 		!hmac.Equal([]byte(st.Proof), []byte(proof(n.Token, number))) {
-		return "", false
+		return "", openState{}, false
 	}
-	return base + "/", true
+	return base + "/", st, true
 }
 
 func proof(token, number string) string {
