@@ -237,6 +237,7 @@ type soapRawBodyOut struct {
 // parseSOAPEnvelopeStrictly parses a SOAP 1.1 Envelope, requiring a root <Envelope> element in
 // SOAPEnvelopeNS, exactly one <Body> child, and no trailing non-whitespace tokens after </Envelope>.
 func parseSOAPEnvelopeStrictly(raw []byte) ([]byte, error) {
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	dec := xml.NewDecoder(bytes.NewReader(raw))
 	var root xml.StartElement
 	for {

@@ -98,7 +98,7 @@ func (st *submissionStore) add(svc, op, env string, xmlBody []byte, send sendXML
 	defer st.mu.Unlock()
 	st.sweepLocked()
 	if len(st.m) >= maxStoredSubs {
-		return Submission{}, huma.Error429TooManyRequests("too many in-memory submissions; cancel unwanted previews with DELETE /v1/submissions/{id} or DELETE /v1/submissions")
+		return Submission{}, huma.Error429TooManyRequests("too many in-memory submissions; cancel or clear entries with DELETE /v1/submissions/{id} or DELETE /v1/submissions?all=true")
 	}
 	st.m[id] = e
 	return e.Submission, nil
@@ -151,6 +151,17 @@ func (st *submissionStore) remove(id string) error {
 	return nil
 }
 
+func (st *submissionStore) sending() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for _, e := range st.m {
+		if e.Status == "sending" {
+			return true
+		}
+	}
+	return false
+}
+
 func (st *submissionStore) clearPending() int {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -158,6 +169,34 @@ func (st *submissionStore) clearPending() int {
 	n := 0
 	for id, e := range st.m {
 		if e.Status == "pending" {
+			delete(st.m, id)
+			n++
+		}
+	}
+	return n
+}
+
+func (st *submissionStore) clearCompleted() int {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.sweepLocked()
+	n := 0
+	for id, e := range st.m {
+		if e.Status == "sent" || e.Status == "failed" {
+			delete(st.m, id)
+			n++
+		}
+	}
+	return n
+}
+
+func (st *submissionStore) clearAllNonSending() int {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.sweepLocked()
+	n := 0
+	for id, e := range st.m {
+		if e.Status != "sending" {
 			delete(st.m, id)
 			n++
 		}
@@ -207,16 +246,6 @@ func (st *submissionStore) finish(id string, res sendResult, err error) Submissi
 	return e.Submission
 }
 
-func (s *service) envLabel() string {
-	if s.client == nil {
-		return "offline"
-	}
-	if s.env == "" {
-		return string(efatura.EnvTest)
-	}
-	return string(s.env)
-}
-
 type submissionOut struct {
 	Body Submission
 }
@@ -226,7 +255,7 @@ func (s *service) prepare(svc, op string, marshal func() ([]byte, error), send s
 	if err != nil {
 		return nil, err
 	}
-	sub, err := s.submissions.add(svc, op, s.envLabel(), xmlBody, send)
+	sub, err := s.addPrepared(svc, op, xmlBody, send)
 	if err != nil {
 		return nil, err
 	}
@@ -513,23 +542,35 @@ func (s *service) registerSubmissions() {
 		return out, nil
 	})
 
+	type clearSubsIn struct {
+		All       bool `query:"all" doc:"When true, clears pending, sent, and failed entries. Actively sending submissions are never removed."`
+		Completed bool `query:"completed" doc:"When true (and all is false), clears only completed (sent and failed) entries, preserving pending previews."`
+	}
 	add(s, huma.Operation{
-		OperationID: "clear-pending-submissions",
+		OperationID: "clear-submissions",
 		Method:      http.MethodDelete,
 		Path:        "/v1/submissions",
 		Tags:        subTags,
-		Summary:     "Cancel all pending submission previews",
-		Description: "Requires the human approver token. Removes all pending previews from memory so a queue flood cannot block new submissions. Never exposed as an MCP tool.",
+		Summary:     "Clear pending, completed, or all non-sending submissions",
+		Description: "Requires the human approver token. By default cancels pending previews; pass completed=true to clear only sent/failed history, or all=true to clear all non-sending entries. Never exposed as an MCP tool.",
 		Metadata:    map[string]any{approveMeta: true},
-	}, false, false, false, func(ctx context.Context, _ *struct{}) (*deleteOut, error) {
+	}, false, false, false, func(ctx context.Context, in *clearSubsIn) (*deleteOut, error) {
 		out := &deleteOut{}
-		out.Body.Deleted = s.submissions.clearPending()
+		switch {
+		case in.All:
+			out.Body.Deleted = s.submissions.clearAllNonSending()
+		case in.Completed:
+			out.Body.Deleted = s.submissions.clearCompleted()
+		default:
+			out.Body.Deleted = s.submissions.clearPending()
+		}
 		return out, nil
 	})
 
 	type xmlOut struct {
-		ContentType string `header:"Content-Type"`
-		Body        []byte
+		ContentType  string `header:"Content-Type"`
+		CacheControl string `header:"Cache-Control"`
+		Body         []byte
 	}
 	add(s, huma.Operation{
 		OperationID: "get-submission-xml",
@@ -554,7 +595,7 @@ func (s *service) registerSubmissions() {
 		if e.xmlBody == nil {
 			return nil, huma.Error404NotFound("the XML was cleared after sending")
 		}
-		return &xmlOut{ContentType: "application/xml; charset=utf-8", Body: e.xmlBody}, nil
+		return &xmlOut{ContentType: "application/xml; charset=utf-8", CacheControl: "no-store", Body: e.xmlBody}, nil
 	})
 
 	add(s, huma.Operation{
@@ -566,11 +607,7 @@ func (s *service) registerSubmissions() {
 		Description: "Requires the human approver token. Verifies the SHA-256 of the exact previewed SOAP Body XML, sends those exact bytes to AT once, and records AT's response. Never exposed as an MCP tool.",
 		Metadata:    map[string]any{approveMeta: true},
 	}, false, false, true, func(ctx context.Context, in *idIn) (*submissionOut, error) {
-		c, err := s.requireATClient()
-		if err != nil {
-			return nil, err
-		}
-		e, err := s.submissions.take(in.ID)
+		c, e, err := s.beginConfirm(in.ID)
 		if err != nil {
 			return nil, err
 		}

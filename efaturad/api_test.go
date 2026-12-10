@@ -197,7 +197,7 @@ func TestMCPEndToEndAndNoConfirmTool(t *testing.T) {
 	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, nil)
 	cs, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:   srv.URL + "/mcp",
-		HTTPClient: &http.Client{Transport: bearerTransport{token: testReader}},
+		HTTPClient: &http.Client{Transport: toEfaturad{find: at(srv.URL+"/mcp", testReader)}},
 	}, nil)
 	if err != nil {
 		t.Fatalf("MCP connect: %v", err)
